@@ -33,6 +33,36 @@ const PIXEL_VERTICAL: u32 = 96;
 const PIXEL_HORIZONTAL: u32 = 97;
 const HID: u32 = 0;
 
+#[repr(C)]
+pub struct Timebase {
+    numer: u32,
+    denom: u32,
+}
+
+impl Timebase {
+    pub fn system() -> io::Result<Self> {
+        extern "C" {
+            fn mach_timebase_info(info: *mut Timebase) -> i32;
+        }
+        let mut info = Self { numer: 0, denom: 0 };
+        if unsafe { mach_timebase_info(&mut info) } != 0 || info.numer == 0 || info.denom == 0 {
+            return Err(io::Error::other("cannot read the Mach clock timebase"));
+        }
+        Ok(info)
+    }
+
+    // The M3's HID tap can report raw Mach ticks. Session and synthesized
+    // events may already be in nanoseconds. Both clocks start at boot.
+    // Use the local acknowledgment time only to distinguish the units.
+    pub fn event_ns(&self, stamp: u64, arrival: u64) -> u64 {
+        let scaled = u128::from(stamp) * u128::from(self.numer) / u128::from(self.denom);
+        match u64::try_from(scaled) {
+            Ok(ns) if ns.abs_diff(arrival) < stamp.abs_diff(arrival) => ns,
+            _ => stamp,
+        }
+    }
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightListenEventAccess() -> bool;
@@ -377,6 +407,19 @@ pub fn post(input: Input, point: Point, other_button: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_time_preserves_nanoseconds_and_converts_hid_ticks() {
+        let clock = Timebase {
+            numer: 125,
+            denom: 3,
+        };
+        let arrival = 4_659_424_000_500_000;
+        let ns = 4_659_424_000_000_000;
+        assert_eq!(clock.event_ns(111_826_176_000_000, arrival), ns);
+        assert_eq!(clock.event_ns(ns, arrival), ns);
+        assert_eq!(clock.event_ns(0, arrival), 0);
+    }
 
     #[test]
     fn edges_require_outward_motion() {

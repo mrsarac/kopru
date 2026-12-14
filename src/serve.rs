@@ -26,11 +26,12 @@ struct Sender {
     last_ack: Option<u32>,
     hello: u64,
     clock: Clock,
+    timebase: mac::Timebase,
     samples: Vec<i128>,
 }
 
 impl Sender {
-    fn new(socket: UdpSocket, screen: Screen, ready: Packet, end: u64) -> Self {
+    fn new(socket: UdpSocket, screen: Screen, ready: Packet, end: u64) -> io::Result<Self> {
         let mut sender = Self {
             socket,
             screen,
@@ -46,10 +47,11 @@ impl Sender {
             last_ack: None,
             hello: ready.token,
             clock: Clock::default(),
+            timebase: mac::Timebase::system()?,
             samples: Vec::with_capacity(SAMPLES),
         };
         sender.reply(ready, end);
-        sender
+        Ok(sender)
     }
 
     fn transmit(&mut self, body: Body, stamp: u64) -> io::Result<()> {
@@ -153,8 +155,9 @@ impl Sender {
             {
                 self.last = Instant::now();
                 self.last_ack = Some(packet.seq);
-                if posted != 0 && self.samples.len() < SAMPLES {
-                    if let Some(elapsed) = self.clock.elapsed(packet.stamp, posted) {
+                if posted != 0 && packet.stamp != 0 && self.samples.len() < SAMPLES {
+                    let stamp = self.timebase.event_ns(packet.stamp, end);
+                    if let Some(elapsed) = self.clock.elapsed(stamp, posted) {
                         self.samples.push(elapsed);
                     }
                 }
@@ -295,7 +298,7 @@ unsafe fn add_source(source: Handle) -> io::Result<()> {
 }
 
 pub fn run(socket: UdpSocket, ready: Packet, end: u64) -> io::Result<()> {
-    let mut sender = Sender::new(socket, Screen::main()?, ready, end);
+    let mut sender = Sender::new(socket, Screen::main()?, ready, end)?;
     let data = (&raw mut sender).cast();
     let context = DescriptorContext {
         version: 0,
@@ -366,7 +369,7 @@ mod tests {
     fn silence_disarms_capture_and_old_replies_cannot_rearm_it() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let ready = ready();
-        let mut sender = Sender::new(socket, Screen::default(), ready, 30);
+        let mut sender = Sender::new(socket, Screen::default(), ready, 30).unwrap();
         assert_eq!(sender.token, 9);
         sender.last = Instant::now() - SILENCE;
         sender.deadline();
@@ -407,7 +410,7 @@ mod tests {
         socket.connect(peer.local_addr()?)?;
         peer.connect(socket.local_addr()?)?;
         peer.set_read_timeout(Some(TICK))?;
-        let mut sender = Sender::new(socket, Screen::main()?, ready(), 30);
+        let mut sender = Sender::new(socket, Screen::main()?, ready(), 30)?;
         let dispatch = |sender: &mut Sender, input: Input| {
             let event = mac::create_event(input, Point::default(), 2).unwrap();
             unsafe {

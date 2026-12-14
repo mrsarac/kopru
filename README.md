@@ -176,7 +176,9 @@ using the client's reply time and the midpoint of the sender's request and respo
 The client acknowledges each input immediately after `CGEventPost`. On return, the
 sender reports up to 10,000 acknowledged samples per crossing, subtracting the event's
 Core Graphics timestamp and the estimated offset from the client post timestamp.
-Both Macs use uptime nanoseconds. Asymmetry, scheduling and clock drift can bias
+The sender converts raw Mach ticks to uptime nanoseconds using the system timebase.
+It chooses the timestamp units closest to the local acknowledgment time and skips
+missing timestamps. Asymmetry, scheduling and clock drift can bias
 the estimate, even below zero. This does not measure application or display latency.
 
 ## Goals for v1.0
