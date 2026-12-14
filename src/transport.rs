@@ -12,10 +12,14 @@ pub const SILENCE: Duration = Duration::from_secs(2);
 pub const TICK: Duration = Duration::from_secs(1);
 
 pub fn now() -> u64 {
+    clock(libc::CLOCK_UPTIME_RAW)
+}
+
+pub fn clock(id: libc::clockid_t) -> u64 {
     extern "C" {
         fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
     }
-    unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) }
+    unsafe { clock_gettime_nsec_np(id) }
 }
 
 pub fn nonce() -> u64 {
@@ -24,10 +28,20 @@ pub fn nonce() -> u64 {
     value.max(1)
 }
 
-pub fn open(link: &Link, mut peer: SocketAddr, client: bool) -> io::Result<UdpSocket> {
+pub fn open(link: &Link, peer: SocketAddr, client: bool) -> io::Result<UdpSocket> {
+    bind(link, peer, client, SERVER, CLIENT)
+}
+
+pub fn bind(
+    link: &Link,
+    mut peer: SocketAddr,
+    client: bool,
+    server_port: u16,
+    client_port: u16,
+) -> io::Result<UdpSocket> {
     let mut local = link.local;
-    local.set_port(if client { CLIENT } else { SERVER });
-    peer.set_port(if client { SERVER } else { CLIENT });
+    local.set_port(if client { client_port } else { server_port });
+    peer.set_port(if client { server_port } else { client_port });
     let socket = UdpSocket::bind(local)?;
     let name = CString::new(link.name.as_str())?;
     let index = unsafe { libc::if_nametoindex(name.as_ptr()) };

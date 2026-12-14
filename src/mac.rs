@@ -142,6 +142,12 @@ pub fn interactive() -> io::Result<()> {
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status));
         }
+    }
+    signals()
+}
+
+pub fn signals() -> io::Result<()> {
+    unsafe {
         for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             if libc::signal(signal, stop as *const () as _) == libc::SIG_ERR {
                 return Err(io::Error::last_os_error());

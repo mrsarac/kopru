@@ -5,6 +5,8 @@ mod mac;
 mod proto;
 mod serve;
 mod transport;
+mod wifi;
+mod wireless_bench;
 
 use links::{Kind, Link};
 use proto::Body;
@@ -14,6 +16,9 @@ use transport::{nonce, open, request};
 
 const USAGE: &str = "kopru links [--peer IP]...
 kopru bench --peer IP [--peer IP]...
+kopru bench --wifi [--listen] --peer IP --timeline NEW.csv [--samples N] [--interval-ms 4]
+  [--service none|vo|rv] [--dscp 0|46|48] [--copies 1|2|3] [--spacing-ms 0|1|2]
+  [--warm-hz 0|100..200] [--qos interactive|default] [--multipath --peer IP%awdl0]
 kopru serve --peer IP [--peer IP]... [--check]
 kopru client --peer IP [--peer IP]... [--bench-only | --check]
 Use the local interface suffix for scoped IPv6, e.g. fe80::2%en13.";
@@ -77,6 +82,10 @@ fn run() -> io::Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    let mut wireless = false;
+    let mut bench_cfg = wireless_bench::Config::default();
+    let mut options = wifi::Options::default();
+    let mut needs_wifi = false;
     let mut peers = Vec::new();
     let mut bench_only = false;
     let mut check = false;
@@ -88,9 +97,39 @@ fn run() -> io::Result<()> {
                     peers.push(peer);
                 }
             }
+            "--wifi" if command == "bench" => wireless = true,
+            "--listen" if command == "bench" => {
+                bench_cfg.listen = true;
+                needs_wifi = true;
+            }
+            "--samples" | "--interval-ms" | "--timeline" if command == "bench" => {
+                needs_wifi = true;
+                let value = args.next().ok_or_else(invalid)?;
+                match arg.as_str() {
+                    "--samples" => {
+                        bench_cfg.samples = value
+                            .parse()
+                            .ok()
+                            .filter(|v| (1..=1_000_000).contains(v))
+                            .ok_or_else(invalid)?
+                    }
+                    "--interval-ms" => {
+                        bench_cfg.interval_ms = value
+                            .parse()
+                            .ok()
+                            .filter(|v| (1..=1000).contains(v))
+                            .ok_or_else(invalid)?
+                    }
+                    _ => bench_cfg.timeline = value,
+                }
+            }
             "--bench-only" if command == "client" && !check => bench_only = true,
             "--check" if matches!(command.as_str(), "serve" | "client") && !bench_only => {
                 check = true
+            }
+            _ if command == "bench" => {
+                needs_wifi = true;
+                options.parse(&arg, &mut args)?;
             }
             _ => return Err(invalid()),
         }
@@ -111,7 +150,17 @@ fn run() -> io::Result<()> {
             return Ok(());
         }
     }
-    mac::interactive()?;
+    if needs_wifi && !wireless {
+        return Err(invalid());
+    }
+    if options.interactive {
+        mac::interactive()?;
+    } else {
+        mac::signals()?;
+    }
+    if wireless {
+        return wireless_bench::run(&peers, options, bench_cfg);
+    }
     eprintln!("{}", proto::SECURITY);
     let mut sockets = Vec::new();
     for link in links::list()? {
