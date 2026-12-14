@@ -1,4 +1,4 @@
-use crate::bench::{Clock, InputCounts, Timings};
+use crate::bench::{InputCounts, Timings};
 use crate::mac::{self, Handle, Parked, Point, Screen, SecureInput};
 use crate::proto::{
     Body, Input, Packet, INPUTS, KEY_DOWN, LEFT_DRAG, MOVE, OTHER_DRAG, RIGHT_DRAG, SCROLL,
@@ -27,7 +27,7 @@ struct Sender {
     seq: u32,
     last_ack: Option<u32>,
     hello: u64,
-    clock: Clock,
+    arm_at: Instant,
     timebase: mac::Timebase,
     timings: Timings,
 }
@@ -48,7 +48,7 @@ impl Sender {
             seq: 0,
             last_ack: None,
             hello: ready.token,
-            clock: Clock::default(),
+            arm_at: Instant::now(),
             timebase: mac::Timebase::system()?,
             timings: Timings::new(),
         };
@@ -82,11 +82,10 @@ impl Sender {
         }
         self.token = 0;
         self.hello = 0;
-        self.clock = Clock::default();
     }
 
     fn handle(&mut self, input: Input, point: Point, stamp: u64, tap: u64) -> bool {
-        if let Some(cursor) = &self.cursor {
+        if self.cursor.is_some() {
             // This event belongs to the remote crossing even if it ends it.
             // Never replay it into the foreground app on a failed send.
             self.captured.record(input);
@@ -94,16 +93,19 @@ impl Sender {
                 self.release("escape");
             } else if self.last.elapsed() >= SILENCE || self.secure.enabled() {
                 self.release("watchdog or Secure Input");
-            } else if matches!(input.kind, MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG)
-                && !cursor.pin()
-            {
-                self.release("cannot hold cursor");
             } else {
                 self.timings.sending(self.seq, tap, now());
                 if self.transmit(Body::Input(input), stamp).is_err() {
                     self.release("send failed");
                 } else {
                     self.sent.record(input);
+                    // The warp can block in WindowServer. Send the original
+                    // deltas first, then pin before returning from this tap.
+                    if matches!(input.kind, MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG)
+                        && self.cursor.as_ref().is_some_and(|cursor| !cursor.pin())
+                    {
+                        self.release("cannot hold cursor");
+                    }
                 }
             }
             return true;
@@ -112,7 +114,11 @@ impl Sender {
         let Some(row) = self.screen.entry(point, input) else {
             return false;
         };
-        if self.token == 0 || self.last.elapsed() >= SILENCE || self.secure.enabled() {
+        if self.token == 0
+            || Instant::now() < self.arm_at
+            || self.last.elapsed() >= SILENCE
+            || self.secure.enabled()
+        {
             return false;
         }
         let Ok(cursor) = Parked::new(point) else {
@@ -139,7 +145,7 @@ impl Sender {
             return;
         }
         match packet.body {
-            Body::Ready { cookie, time }
+            Body::Ready { cookie, .. }
                 if self.cursor.is_none()
                     && packet.token == self.hello
                     && packet.stamp <= end
@@ -148,7 +154,6 @@ impl Sender {
                 self.hello = 0;
                 self.token = cookie;
                 self.last = Instant::now();
-                self.clock.calibrate(packet.stamp, time, time, end);
             }
             Body::Back if packet.token == self.token => self.release("peer returned control"),
             Body::Ack { posted, received }
@@ -161,8 +166,7 @@ impl Sender {
                 self.last_ack = Some(packet.seq);
                 if posted != 0 && packet.stamp != 0 && received != 0 {
                     let stamp = self.timebase.event_ns(packet.stamp, end);
-                    self.timings
-                        .ack(packet.seq, stamp, received, posted, &self.clock);
+                    self.timings.ack(packet.seq, stamp, received, posted, end);
                 }
             }
             _ => {}
@@ -311,6 +315,12 @@ unsafe fn add_source(source: Handle) -> io::Result<()> {
 
 pub fn run(socket: UdpSocket, ready: Packet, end: u64) -> io::Result<()> {
     let mut sender = Sender::new(socket, Screen::main()?, ready, end)?;
+    // Keep the normal taps and idle handshakes running during the CPU
+    // measurement, but leave accidental edge crossings local.
+    if std::env::var("KOPRU_BENCH_IDLE").as_deref() == Ok("1") {
+        sender.arm_at += Duration::from_secs(315);
+        eprintln!("idle measurement: edge entry starts in 315 seconds");
+    }
     let data = (&raw mut sender).cast();
     let context = DescriptorContext {
         version: 0,
@@ -430,19 +440,110 @@ mod tests {
         assert!(!escape(Input { first: 41, ..key }));
     }
 
+    struct Restore(Point);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe {
+                mac::CGWarpMouseCursorPosition(self.0);
+            }
+        }
+    }
+
+    fn dispatch(sender: &mut Sender, input: Input) -> bool {
+        extern "C" {
+            fn CGEventSetTimestamp(event: Handle, stamp: u64);
+        }
+        let created = now();
+        let event = mac::create_event(
+            input,
+            Point {
+                horizontal: 0.0,
+                vertical: 360.0,
+            },
+            2,
+        )
+        .unwrap();
+        unsafe {
+            // In-memory Core Graphics events can have a zero timestamp.
+            CGEventSetTimestamp(event, created);
+            let result = on_input(
+                null_mut(),
+                input.kind.into(),
+                event,
+                (&raw mut *sender).cast(),
+            );
+            mac::CFRelease(event);
+            result.is_null()
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an explicit USB peer with a live client; moves both cursors"]
+    fn cable_motion_and_escape() -> io::Result<()> {
+        use crate::{links, transport};
+        let address =
+            std::env::var("KOPRU_TEST_PEER").expect("set KOPRU_TEST_PEER to a cable address");
+        let peer = links::parse_peer(&address)?;
+        let link = links::list()?
+            .into_iter()
+            .find(|l| {
+                matches!(l.kind, links::Kind::UsbNcm | links::Kind::Thunderbolt) && l.matches(peer)
+            })
+            .expect("no matching cable interface");
+        let socket = transport::open(&link, peer, false)?;
+        mac::interactive()?;
+        let (ready, end) = transport::request(&socket, nonce(), 0, Body::Hello)?;
+        let _restore = Restore(mac::cursor_position().unwrap());
+        let mut sender = Sender::new(socket, Screen::main()?, ready, end)?;
+        let mut fds = [transport::descriptor(&sender.socket)];
+        // Move by one point around the arrival location. Each input must
+        // receive a real ACK before the next. No clicks, text or shortcuts
+        // are posted to an app, and no global event tap is installed.
+        for seq in 0..=500 {
+            let input = Input {
+                kind: MOVE,
+                first: if seq == 0 || seq % 2 == 1 { -1 } else { 1 },
+                second: 0,
+                flags: 0,
+            };
+            assert!(dispatch(&mut sender, input));
+            transport::wait(&mut fds, TICK)?;
+            let Some((reply, end)) = receive(&sender.socket)? else {
+                sender.release("cable test interrupted");
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "no cable ACK for sequence {seq}, revents={}",
+                        fds[0].revents
+                    ),
+                ));
+            };
+            assert_eq!(reply.seq, seq);
+            assert!(matches!(reply.body, Body::Ack { .. }));
+            sender.reply(reply, end);
+            assert_eq!(sender.last_ack, Some(seq));
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let key = Input {
+            kind: KEY_DOWN,
+            first: KEY_K,
+            second: 0,
+            flags: ESCAPE_MODIFIERS,
+        };
+        assert!(escape(key));
+        assert_eq!(sender.timings.len(), 500);
+        assert!(dispatch(&mut sender, key));
+        assert!(sender.cursor.is_none());
+        assert_eq!(sender.token, 0);
+        assert!(!dispatch(&mut sender, key));
+        Ok(())
+    }
+
     #[test]
     #[ignore = "temporarily parks the desktop cursor; run in a trusted Terminal"]
     fn remote_suppression() -> io::Result<()> {
         // Dispatch in-memory events directly to the real callback. Nothing
         // goes through CGEventPost or to an application on either Mac.
-        struct Restore(Point);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                unsafe {
-                    mac::CGWarpMouseCursorPosition(self.0);
-                }
-            }
-        }
         let _restore = Restore(mac::cursor_position().unwrap());
         let socket = UdpSocket::bind("127.0.0.1:0")?;
         let peer = UdpSocket::bind("127.0.0.1:0")?;
@@ -450,19 +551,6 @@ mod tests {
         peer.connect(socket.local_addr()?)?;
         peer.set_read_timeout(Some(TICK))?;
         let mut sender = Sender::new(socket, Screen::main()?, ready(), 30)?;
-        let dispatch = |sender: &mut Sender, input: Input| {
-            let event = mac::create_event(input, Point::default(), 2).unwrap();
-            unsafe {
-                let result = on_input(
-                    null_mut(),
-                    input.kind.into(),
-                    event,
-                    (&raw mut *sender).cast(),
-                );
-                mac::CFRelease(event);
-                result.is_null()
-            }
-        };
         let entry = Input {
             kind: MOVE,
             first: -1,

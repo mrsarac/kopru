@@ -42,7 +42,7 @@ impl InputCounts {
 pub struct Timings {
     pending: Vec<(u32, u64, u64)>,
     stages: [Vec<i128>; 5],
-    slowest: [usize; 4],
+    clock: Clock,
 }
 
 impl Timings {
@@ -50,7 +50,7 @@ impl Timings {
         Self {
             pending: vec![(0, 0, 0); 1024],
             stages: std::array::from_fn(|_| Vec::with_capacity(SAMPLES)),
-            slowest: [0; 4],
+            clock: Clock::default(),
         }
     }
 
@@ -59,29 +59,53 @@ impl Timings {
         self.pending[slot] = (seq, tap, send);
     }
 
-    pub fn ack(&mut self, seq: u32, event: u64, received: u64, posted: u64, clock: &Clock) {
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.stages[0].len()
+    }
+
+    pub fn ack(&mut self, seq: u32, event: u64, received: u64, posted: u64, end: u64) {
         let (id, tap, send) = self.pending[seq as usize % self.pending.len()];
         if id != seq || tap == 0 || self.stages[0].len() >= SAMPLES {
             return;
         }
-        let Some(total) = clock.elapsed(event, posted) else {
-            return;
-        };
+        // Measure the offset from this crossing's own request/reply pairs.
+        // A delayed idle handshake after peer suspension can be asymmetric.
+        self.clock.calibrate(send, received, posted, end);
+        let total = i128::from(posted) - i128::from(event);
         let before = i128::from(tap) - i128::from(event);
         let callback = i128::from(send) - i128::from(tap);
         let client = i128::from(posted) - i128::from(received);
         let path = total - before - callback - client;
         let values = [before, callback, path, client, total];
-        if total > 5_000_000 {
-            let largest = (0..4).max_by_key(|&i| values[i]).unwrap();
-            self.slowest[largest] += 1;
-        }
         for (samples, ns) in self.stages.iter_mut().zip(values) {
             samples.push(ns);
         }
     }
 
+    fn align(&mut self, offset: i128) -> [usize; 4] {
+        let mut largest = [0; 4];
+        for i in 0..self.stages[0].len() {
+            self.stages[2][i] -= offset;
+            self.stages[4][i] -= offset;
+            if self.stages[4][i] > 5_000_000 {
+                let index = (0..4).max_by_key(|&stage| self.stages[stage][i]).unwrap();
+                largest[index] += 1;
+            }
+        }
+        largest
+    }
+
     pub fn finish(&mut self) {
+        let Some((rtt, offset)) = self.clock.best.take() else {
+            for stage in &mut self.stages {
+                stage.clear();
+            }
+            eprintln!("input-to-post estimate: no calibrated samples");
+            return;
+        };
+        let slowest = self.align(offset);
+        eprintln!("input calibration: best_network_rtt_ns={rtt}");
         let labels = [
             "event-to-tap",
             "tap-to-send",
@@ -91,18 +115,17 @@ impl Timings {
         ];
         eprintln!(
             "largest stage for inputs over 5 ms: before_tap={} callback={} path={} client={}",
-            self.slowest[0], self.slowest[1], self.slowest[2], self.slowest[3]
+            slowest[0], slowest[1], slowest[2], slowest[3]
         );
         for (label, values) in labels.into_iter().zip(&mut self.stages) {
             report(label, values);
             values.clear();
         }
-        self.slowest = [0; 4];
     }
 }
 
 #[derive(Default)]
-pub struct Clock {
+struct Clock {
     best: Option<(u64, i128)>,
 }
 
@@ -118,7 +141,8 @@ impl Clock {
         }
     }
 
-    pub fn elapsed(&self, local: u64, remote: u64) -> Option<i128> {
+    #[cfg(test)]
+    fn elapsed(&self, local: u64, remote: u64) -> Option<i128> {
         self.best
             .map(|(_, offset)| i128::from(remote) - i128::from(local) - offset)
     }
@@ -194,15 +218,15 @@ mod tests {
 
     #[test]
     fn stage_times_match_one_event_and_ignore_overwritten_slots() {
-        let mut clock = Clock::default();
-        clock.calibrate(100, 160, 160, 120);
         let mut t = Timings::new();
         t.sending(2, 1, 2);
         t.sending(1026, 6_000_000, 6_000_010);
-        t.ack(2, 10, 100, 300, &clock);
-        t.ack(1026, 10, 6_000_090, 6_000_120, &clock);
+        t.ack(2, 10, 100, 300, 400);
+        t.ack(1026, 10, 6_000_090, 6_000_120, 6_000_100);
+        assert_eq!(t.clock.best, Some((60, 50)));
+        let slowest = t.align(50);
         assert_eq!(t.stages.map(|v| v[0]), [5_999_990, 10, 30, 30, 6_000_060]);
-        assert_eq!(t.slowest, [1, 0, 0, 0]);
+        assert_eq!(slowest, [1, 0, 0, 0]);
     }
 
     #[test]
