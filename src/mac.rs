@@ -198,7 +198,7 @@ impl SecureInput {
 impl Screen {
     pub fn main() -> io::Result<Self> {
         let screen = unsafe { CGDisplayBounds(CGMainDisplayID()) };
-        if screen.width < 16.0 || screen.height < 2.0 {
+        if !(16.0..=65535.0).contains(&screen.width) || !(2.0..=65535.0).contains(&screen.height) {
             return Err(io::Error::other("no usable main display"));
         }
         Ok(screen)
@@ -213,11 +213,15 @@ impl Screen {
         Some((fraction.clamp(0.0, 1.0) * f64::from(u16::MAX)).round() as u16)
     }
 
-    pub fn arrival(&self, row: u16) -> Point {
+    pub fn dimensions(self) -> (u16, u16) {
+        (self.width as u16, self.height as u16)
+    }
+
+    pub fn arrival(self, row: u16) -> Point {
+        let target = Motion::arrival(self.dimensions(), row);
         Point {
-            horizontal: self.origin.horizontal + self.width - 8.0,
-            vertical: self.origin.vertical
-                + f64::from(row) * (self.height - 1.0) / f64::from(u16::MAX),
+            horizontal: self.origin.horizontal + f64::from(target.x),
+            vertical: self.origin.vertical + f64::from(target.y),
         }
     }
 
@@ -467,9 +471,9 @@ mod tests {
                 token: 1,
                 seq: 1,
                 stamp: 1,
-                body: Body::Input(captured),
+                body: Body::Input(captured, Motion::default()),
             };
-            let Body::Input(decoded) = Packet::decode(&packet.encode()).unwrap().body else {
+            let Body::Input(decoded, _) = Packet::decode(&packet.encode()).unwrap().body else {
                 panic!("expected scroll input");
             };
             assert_eq!(decoded, input);

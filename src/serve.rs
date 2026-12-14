@@ -1,8 +1,6 @@
 use crate::bench::{InputCounts, Timings};
 use crate::mac::{self, Handle, Parked, Point, Screen, SecureInput};
-use crate::proto::{
-    Body, Input, Packet, INPUTS, KEY_DOWN, LEFT_DRAG, MOVE, OTHER_DRAG, RIGHT_DRAG, SCROLL,
-};
+use crate::proto::{Body, Input, Motion, Packet, INPUTS, KEY_DOWN, MOVE, SCROLL};
 use crate::transport::{nonce, now, receive, send, SILENCE, TICK};
 use std::io;
 use std::net::UdpSocket;
@@ -25,6 +23,8 @@ struct Sender {
     next_tick: Instant,
     token: u64,
     seq: u32,
+    remote_size: (u16, u16),
+    motion: Motion,
     last_ack: Option<u32>,
     hello: u64,
     arm_at: Instant,
@@ -46,6 +46,8 @@ impl Sender {
             next_tick: Instant::now() + TICK,
             token: 0,
             seq: 0,
+            remote_size: (0, 0),
+            motion: Motion::default(),
             last_ack: None,
             hello: ready.token,
             arm_at: Instant::now(),
@@ -63,7 +65,10 @@ impl Sender {
             stamp,
             body,
         };
-        self.seq = self.seq.wrapping_add(1);
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("sequence exhausted"))?;
         send(&self.socket, packet)
     }
 
@@ -94,15 +99,20 @@ impl Sender {
             } else if self.last.elapsed() >= SILENCE || self.secure.enabled() {
                 self.release("watchdog or Secure Input");
             } else {
+                if input.is_motion() {
+                    self.motion.advance(self.remote_size, input);
+                }
+                let body = Body::Input(input, self.motion);
+                if !input.is_motion() {
+                    self.motion.critical = self.seq;
+                }
                 self.timings.sending(self.seq, tap, now());
-                if self.transmit(Body::Input(input), stamp).is_err() {
+                if self.transmit(body, stamp).is_err() {
                     self.release("send failed");
                 } else {
                     self.sent.record(input);
-                    // The warp can block in WindowServer. Send the original
-                    // deltas first, then pin before returning from this tap.
-                    if matches!(input.kind, MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG)
-                        && self.cursor.as_ref().is_some_and(|cursor| !cursor.pin())
+                    // Send the destination before a potentially blocking warp.
+                    if input.is_motion() && self.cursor.as_ref().is_some_and(|cursor| !cursor.pin())
                     {
                         self.release("cannot hold cursor");
                     }
@@ -128,6 +138,7 @@ impl Sender {
         self.cursor = Some(cursor);
         self.captured = InputCounts::default();
         self.sent = InputCounts::default();
+        self.motion = Motion::arrival(self.remote_size, row);
         self.seq = 0;
         self.last_ack = None;
         self.hello = 0;
@@ -145,14 +156,18 @@ impl Sender {
             return;
         }
         match packet.body {
-            Body::Ready { cookie, .. }
-                if self.cursor.is_none()
-                    && packet.token == self.hello
-                    && packet.stamp <= end
-                    && end - packet.stamp < SILENCE.as_nanos() as u64 =>
+            Body::Ready {
+                cookie,
+                width,
+                height,
+            } if self.cursor.is_none()
+                && packet.token == self.hello
+                && packet.stamp <= end
+                && end - packet.stamp < SILENCE.as_nanos() as u64 =>
             {
                 self.hello = 0;
                 self.token = cookie;
+                self.remote_size = (width, height);
                 self.last = Instant::now();
             }
             Body::Back if packet.token == self.token => self.release("peer returned control"),
@@ -186,7 +201,7 @@ impl Sender {
                 cursor.sample("during");
                 if !cursor.pin() {
                     self.release("cannot hold cursor");
-                } else if self.transmit(Body::Beat, 0).is_err() {
+                } else if self.transmit(Body::Beat(self.motion), 0).is_err() {
                     self.release("heartbeat failed");
                 }
             } else {
@@ -400,7 +415,7 @@ pub fn run(socket: UdpSocket, ready: Packet, end: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{Scroll, FLAGS, KEY_UP, LEFT_DOWN, LEFT_UP};
+    use crate::proto::{Scroll, FLAGS, KEY_UP, LEFT_DOWN, LEFT_DRAG, LEFT_UP};
 
     fn ready() -> Packet {
         Packet {
@@ -409,7 +424,8 @@ mod tests {
             stamp: 10,
             body: Body::Ready {
                 cookie: 9,
-                time: 20,
+                width: 1920,
+                height: 1080,
             },
         }
     }
@@ -592,7 +608,9 @@ mod tests {
             };
             assert!(dispatch(&mut sender, input));
             assert_eq!(mac::cursor_position(), Some(parked));
-            assert_eq!(receive(&peer)?.unwrap().0.body, Body::Input(input));
+            assert!(
+                matches!(receive(&peer)?.unwrap().0.body, Body::Input(captured, _) if captured == input)
+            );
             expected.record(input);
         }
         for scroll in [
@@ -617,7 +635,9 @@ mod tests {
             }
             .with_scroll(scroll);
             assert!(dispatch(&mut sender, input));
-            assert_eq!(receive(&peer)?.unwrap().0.body, Body::Input(input));
+            assert!(
+                matches!(receive(&peer)?.unwrap().0.body, Body::Input(captured, _) if captured == input)
+            );
             expected.record(input);
         }
         assert_eq!(sender.captured, expected);
