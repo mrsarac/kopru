@@ -2,7 +2,8 @@
 
 Low-latency, zero-GUI keyboard and mouse sharing between Macs.
 
-> **S1 pre-alpha, macOS only.** Source build. The two-Mac acceptance run is pending.
+> **S1 pre-alpha, macOS only.** Build from source. Two Macs exchanged timing probes
+> over a USB cable and Wi-Fi. Desktop input and idle CPU checks are still pending.
 > No installer, background service, pairing or automatic failover yet.
 
 ## Why
@@ -22,11 +23,13 @@ cookie and sequence checks reject unsolicited or stale input. They do **not** au
 the person or protect against an on-path attacker. Encryption and pairing arrive in S3.
 Never type passwords during the test.
 
-1. Build on each Mac with stable Rust. On the mini, use Terminal in the logged-in
-   desktop session, not a remote shell. Keep the checkout and build under
-   `~/kopru-dev/`. No system installation, privileged commands or network changes.
+1. Build on each Mac with stable Rust. Keep the mini's checkout and build under
+   `~/kopru-dev/`. Run these commands from the checkout.
 
    ```sh
+   # On the mini only
+   export PATH="/opt/homebrew/bin:$PATH" CARGO_HOME="$PWD/.cargo"
+   # On both Macs
    cargo build --release --locked
    ./target/release/kopru links
    ```
@@ -45,6 +48,28 @@ Never type passwords during the test.
    ./target/release/kopru client --peer 10.10.10.1 --check
    # right Mac
    ./target/release/kopru serve --peer 10.10.10.2 --check
+   ```
+
+   For a remote launch, save the following as `~/kopru-dev/run-client.command`
+   on the mini. Replace the example address with the right Mac's cable address.
+   The interface after `%` belongs to the mini. Run the same script without
+   `--check` in step 5 after the check passes.
+
+   ```sh
+   #!/bin/zsh
+   set -eo pipefail
+   cd ~/kopru-dev/s1-spike
+   ./target/release/kopru client --peer 'fe80::1%en5' --check 2>&1 | tee ~/kopru-dev/client.log
+   ```
+
+   From the mini's SSH shell, launch the script in the logged-in desktop session
+   and read the log after Terminal starts. Use the same approach for `serve`
+   if the right Mac's current launcher lacks permissions.
+
+   ```sh
+   chmod +x ~/kopru-dev/run-client.command
+   open -a Terminal ~/kopru-dev/run-client.command
+   cat ~/kopru-dev/client.log
    ```
 
 4. **Stop if a permission is missing.** The owner must use Apple menu → System Settings
@@ -79,7 +104,8 @@ Never type passwords during the test.
 
 - The client listens on each matching address. The sender tries Thunderbolt Bridge
   (`bridge0`), USB-NCM, Ethernet, then Wi-Fi, using only supplied peers. S1 recognizes
-  the Apple USB-NCM driver even when the interface has IPv4. The fallback can still
+  the Apple USB-NCM driver even when the interface has IPv4. On our cable the
+  sender printed USB-NCM and the mini printed Ethernet. The fallback can still
   classify an IPv6-only link-local Ethernet interface as USB-NCM. Check the printed
   interface. A matching client response, not just a route, marks a path reachable.
 - UDP ports are 48720 (sender/probe) and 48721 (client). Restart to change paths.
@@ -89,7 +115,23 @@ Never type passwords during the test.
 - Secure Input suspends sharing. A disabled event tap returns control locally before
   re-enabling itself. Avoid changing display layout or sleeping during a run.
 
-## Reproduce the measurements
+## S1 measurements
+
+The M3 sent 10,000 probes with matching replies per run to the M1 mini.
+Times below are round trips in milliseconds. Each run used a timing-only client.
+
+| Path | Build | p50 | p95 | p99 | Timeouts |
+|---|---|---:|---:|---:|---:|
+| USB-NCM, link-local IPv6 | `d341a09` | 0.156 | 0.204 | 0.278 | 0 |
+| USB-NCM, earlier run | `a1b66be` | 0.146 | 0.230 | 0.383 | 12 |
+| Wi-Fi, IPv4 | `a1b66be` | 6.306 | 9.278 | 93.837 | 2 |
+
+The benchmark replaces timed-out probes and excludes them from percentiles.
+The cable rerun logged no missing requests, late replies or send errors.
+The cause of the earlier 12 timeouts remains unknown. See
+[draft PR #1](https://github.com/mrsarac/kopru/pull/1) for commands and raw results.
+
+### Reproduce the measurements
 
 1. To measure only the network without any input permissions, start
    `./target/release/kopru client --bench-only --peer ADDRESS` on the mini.
@@ -107,6 +149,10 @@ Never type passwords during the test.
    last reply. Resume with `fg` on the mini. Do not change any network settings.
 4. Record the printed link, sample counts, timeouts, results, direction, and
    observed cursor and keyboard behavior. Do not record keystrokes or device identifiers.
+   The client reports counts by event type for each crossing and marks right-edge
+   returns. These counts show calls to `CGEventPost`. Check the visible result in
+   the test buffer separately. The sender reports the time since the last reply
+   when it releases control.
 
 `bench` reports nearest-rank p50/p95/p99 in milliseconds for 10,000 matched replies.
 It uses the same fixed-size transport as input. For send, receive, reply and arrival
