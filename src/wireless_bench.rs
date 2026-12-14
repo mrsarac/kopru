@@ -45,7 +45,11 @@ fn handshake(paths: &[UdpSocket], fds: &mut [libc::pollfd], cfg: &Config) -> io:
     let mut next = Instant::now();
     while Instant::now() < end && !crate::mac::stopping() {
         if !cfg.listen && Instant::now() >= next {
-            broadcast(paths, hello)?;
+            if let Err(e) = broadcast(paths, hello) {
+                if e.kind() != io::ErrorKind::ConnectionRefused {
+                    return Err(e);
+                }
+            }
             next = Instant::now() + Duration::from_millis(250);
         }
         let deadline = if cfg.listen { end } else { next.min(end) };
@@ -54,8 +58,12 @@ fn handshake(paths: &[UdpSocket], fds: &mut [libc::pollfd], cfg: &Config) -> io:
             if fd.revents == 0 {
                 continue;
             }
-            let Some((packet, _)) = receive(socket)? else {
-                continue;
+            // The other endpoint may still be starting over SSH.
+            let packet = match receive(socket) {
+                Ok(Some((packet, _))) => packet,
+                Ok(None) => continue,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => continue,
+                Err(e) => return Err(e),
             };
             if packet.body == Body::Hello && packet.seq == hello.seq && packet.stamp == hello.stamp
             {
@@ -152,7 +160,7 @@ pub fn run(peers: &[SocketAddr], opts: Options, cfg: Config) -> io::Result<()> {
             index += 1;
             next += interval;
         }
-        if elapsed.is_none() && Instant::now() >= finish {
+        if index == rows.len() && elapsed.is_none() && Instant::now() >= finish {
             elapsed = Some(cpu_ns().saturating_sub(cpu));
             schedule.stop_warm();
         }
