@@ -8,7 +8,7 @@ pub type Handle = *mut c_void;
 pub type Callback = unsafe extern "C" fn(Handle, u32, Handle, Handle) -> Handle;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Point {
     pub horizontal: f64,
     pub vertical: f64,
@@ -43,7 +43,8 @@ extern "C" {
     fn CGDisplayHideCursor(display: u32) -> i32;
     fn CGDisplayShowCursor(display: u32) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
-    fn CGWarpMouseCursorPosition(point: Point) -> i32;
+    pub fn CGWarpMouseCursorPosition(point: Point) -> i32;
+    fn CGEventCreate(source: Handle) -> Handle;
     fn CGEventGetTimestamp(event: Handle) -> u64;
     fn CGEventGetLocation(event: Handle) -> Point;
     fn CGEventGetFlags(event: Handle) -> u64;
@@ -197,9 +198,23 @@ impl Screen {
     }
 }
 
+pub fn cursor_position() -> Option<Point> {
+    unsafe {
+        let event = CGEventCreate(null_mut());
+        if event.is_null() {
+            return None;
+        }
+        let point = CGEventGetLocation(event);
+        CFRelease(event);
+        Some(point)
+    }
+}
+
 pub struct Parked {
     display: u32,
     restore: Point,
+    samples: u64,
+    max_drift: f64,
 }
 
 impl Parked {
@@ -207,25 +222,53 @@ impl Parked {
         unsafe {
             let display = CGMainDisplayID();
             point.horizontal = CGDisplayBounds(display).origin.horizontal + 8.0;
+            point.vertical = point.vertical.round();
             if CGDisplayHideCursor(display) != 0 {
                 return Err(io::Error::other("cannot hide cursor"));
             }
-            let guard = Self {
+            let mut guard = Self {
                 display,
                 restore: point,
+                samples: 0,
+                max_drift: 0.0,
             };
-            if CGAssociateMouseAndMouseCursorPosition(0) != 0
-                || CGWarpMouseCursorPosition(point) != 0
-            {
+            if CGAssociateMouseAndMouseCursorPosition(0) != 0 || !guard.pin() {
                 return Err(io::Error::other("cannot park cursor"));
             }
+            guard.sample("before");
             Ok(guard)
+        }
+    }
+
+    // Disassociation depends on the foreground app. A Terminal child cannot
+    // rely on it alone. Warping does not enqueue another mouse event.
+    pub fn pin(&self) -> bool {
+        unsafe { CGWarpMouseCursorPosition(self.restore) == 0 }
+    }
+
+    // Read the system cursor, not the incoming event's proposed location.
+    // Allocate a snapshot only at the boundaries and the existing 1 Hz tick.
+    pub fn sample(&mut self, phase: &str) {
+        let Some(point) = cursor_position() else {
+            eprintln!("cursor {phase}: location unavailable");
+            return;
+        };
+        let dx = point.horizontal - self.restore.horizontal;
+        let dy = point.vertical - self.restore.vertical;
+        self.max_drift = self.max_drift.max(dx.hypot(dy));
+        self.samples += 1;
+        if phase != "during" {
+            eprintln!(
+                "cursor {phase}: offset=({dx:.2},{dy:.2}) points samples={} max_drift={:.2}",
+                self.samples, self.max_drift
+            );
         }
     }
 }
 
 impl Drop for Parked {
     fn drop(&mut self) {
+        self.sample("after");
         unsafe {
             CGWarpMouseCursorPosition(self.restore);
             CGAssociateMouseAndMouseCursorPosition(1);
@@ -236,7 +279,16 @@ impl Drop for Parked {
 
 pub unsafe fn create_tap(callback: Callback, data: Handle) -> Handle {
     let mask = INPUTS.iter().fold(0u64, |mask, kind| mask | (1 << kind));
-    CGEventTapCreate(SESSION, 0, 0, mask, callback, data)
+    // Prefer the first active filter before session processing. Some macOS
+    // versions only allow a session tap for an unprivileged process.
+    for (location, name) in [(HID, "HID"), (SESSION, "session")] {
+        let tap = CGEventTapCreate(location, 0, 0, mask, callback, data);
+        if !tap.is_null() {
+            eprintln!("capture: active {name} head tap requested_mask={mask:#x}");
+            return tap;
+        }
+    }
+    null_mut()
 }
 
 pub unsafe fn read(kind: u8, event: Handle) -> (Input, Point, u64) {
@@ -276,7 +328,7 @@ pub fn pressed(input: Input) -> bool {
     input.flags & (1 << bit) != 0
 }
 
-pub fn post(input: Input, point: Point, other_button: u32) -> io::Result<()> {
+pub fn create_event(input: Input, point: Point, other_button: u32) -> io::Result<Handle> {
     unsafe {
         let event = match input.kind {
             KEY_DOWN | KEY_UP | FLAGS => {
@@ -309,6 +361,13 @@ pub fn post(input: Input, point: Point, other_button: u32) -> io::Result<()> {
             _ => CGEventSetIntegerValueField(event, CLICK_COUNT, input.second.into()),
         }
         CGEventSetFlags(event, input.flags);
+        Ok(event)
+    }
+}
+
+pub fn post(input: Input, point: Point, other_button: u32) -> io::Result<()> {
+    let event = create_event(input, point, other_button)?;
+    unsafe {
         CGEventPost(HID, event);
         CFRelease(event);
     }

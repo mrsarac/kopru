@@ -1,6 +1,6 @@
-use crate::bench::{report, Clock, SAMPLES};
+use crate::bench::{report, Clock, InputCounts, SAMPLES};
 use crate::mac::{self, Handle, Parked, Point, Screen, SecureInput};
-use crate::proto::{Body, Input, Packet, KEY_DOWN, MOVE};
+use crate::proto::{Body, Input, Packet, KEY_DOWN, LEFT_DRAG, MOVE, OTHER_DRAG, RIGHT_DRAG};
 use crate::transport::{nonce, now, receive, send, SILENCE, TICK};
 use std::io;
 use std::net::UdpSocket;
@@ -17,6 +17,8 @@ struct Sender {
     tap: Handle,
     secure: SecureInput,
     cursor: Option<Parked>,
+    captured: InputCounts,
+    sent: InputCounts,
     last: Instant,
     next_tick: Instant,
     token: u64,
@@ -35,6 +37,8 @@ impl Sender {
             tap: null_mut(),
             secure: SecureInput::default(),
             cursor: None,
+            captured: InputCounts::default(),
+            sent: InputCounts::default(),
             last: Instant::now(),
             next_tick: Instant::now() + TICK,
             token: 0,
@@ -61,12 +65,15 @@ impl Sender {
 
     fn release(&mut self, reason: &str) {
         let silence = self.last.elapsed();
-        if self.cursor.take().is_some() {
+        if let Some(cursor) = self.cursor.take() {
+            drop(cursor);
             let _ = self.transmit(Body::Leave, 0);
             eprintln!(
                 "local: {reason} (last reply {:.3} ms ago)",
                 silence.as_secs_f64() * 1e3
             );
+            self.captured.report("captured");
+            self.sent.report("sent");
             report("input-to-post estimate", &mut self.samples);
             self.samples.clear();
         }
@@ -76,38 +83,47 @@ impl Sender {
     }
 
     fn handle(&mut self, input: Input, point: Point, stamp: u64) -> bool {
-        if self.cursor.is_some() && escape(input) {
-            self.release("escape");
+        if let Some(cursor) = &self.cursor {
+            // This event belongs to the remote crossing even if it ends it.
+            // Never replay it into the foreground app on a failed send.
+            self.captured.record(input.kind);
+            if escape(input) {
+                self.release("escape");
+            } else if self.last.elapsed() >= SILENCE || self.secure.enabled() {
+                self.release("watchdog or Secure Input");
+            } else if matches!(input.kind, MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG)
+                && !cursor.pin()
+            {
+                self.release("cannot hold cursor");
+            } else if self.transmit(Body::Input(input), stamp).is_err() {
+                self.release("send failed");
+            } else {
+                self.sent.record(input.kind);
+            }
             return true;
         }
-        if self.token == 0 {
+
+        let Some(row) = self.screen.entry(point, input) else {
+            return false;
+        };
+        if self.token == 0 || self.last.elapsed() >= SILENCE || self.secure.enabled() {
             return false;
         }
-        if self.last.elapsed() >= SILENCE || self.secure.enabled() {
-            self.release("watchdog or Secure Input");
+        let Ok(cursor) = Parked::new(point) else {
+            self.release("cannot park cursor");
+            return false;
+        };
+        self.cursor = Some(cursor);
+        self.captured = InputCounts::default();
+        self.sent = InputCounts::default();
+        self.seq = 0;
+        self.last_ack = None;
+        self.hello = 0;
+        if self.transmit(Body::Enter(row), 0).is_err() {
+            self.release("entry failed");
             return false;
         }
-        if self.cursor.is_none() {
-            let Some(row) = self.screen.entry(point, input) else {
-                return false;
-            };
-            let Ok(cursor) = Parked::new(point) else {
-                self.release("cannot park cursor");
-                return false;
-            };
-            self.cursor = Some(cursor);
-            self.seq = 0;
-            self.last_ack = None;
-            self.hello = 0;
-            if self.transmit(Body::Enter(row), 0).is_err() {
-                self.release("entry failed");
-                return false;
-            }
-            eprintln!("remote: Control+Option+Command+K to return");
-        } else if self.transmit(Body::Input(input), stamp).is_err() {
-            self.release("send failed");
-            return false;
-        }
+        eprintln!("remote: Control+Option+Command+K to return");
         true
     }
 
@@ -156,8 +172,11 @@ impl Sender {
             self.next_tick = time + TICK;
             if self.secure.enabled() {
                 self.release("Secure Input");
-            } else if self.cursor.is_some() {
-                if self.transmit(Body::Beat, 0).is_err() {
+            } else if let Some(cursor) = &mut self.cursor {
+                cursor.sample("during");
+                if !cursor.pin() {
+                    self.release("cannot hold cursor");
+                } else if self.transmit(Body::Beat, 0).is_err() {
                     self.release("heartbeat failed");
                 }
             } else {
@@ -193,10 +212,14 @@ unsafe extern "C" fn on_input(_: Handle, kind: u32, event: Handle, data: Handle)
     if kind == 0xffff_fffe || kind == 0xffff_ffff {
         sender.release("event tap disabled");
         mac::CGEventTapEnable(sender.tap, true);
-    } else if !event.is_null()
-        && !mac::stopping()
-        && (sender.cursor.is_some() || kind == u32::from(MOVE))
-    {
+    } else if !event.is_null() && (sender.cursor.is_some() || kind == u32::from(MOVE)) {
+        if mac::stopping() {
+            return if sender.cursor.is_some() {
+                null_mut()
+            } else {
+                event
+            };
+        }
         let (input, point, stamp) = mac::read(kind as u8, event);
         if sender.handle(input, point, stamp) {
             return null_mut();
@@ -325,11 +348,10 @@ pub fn run(socket: UdpSocket, ready: Packet, end: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::{FLAGS, KEY_UP, LEFT_DOWN, LEFT_UP, SCROLL};
 
-    #[test]
-    fn silence_disarms_capture_and_old_replies_cannot_rearm_it() {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let ready = Packet {
+    fn ready() -> Packet {
+        Packet {
             token: 4,
             seq: 0,
             stamp: 10,
@@ -337,7 +359,13 @@ mod tests {
                 cookie: 9,
                 time: 20,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn silence_disarms_capture_and_old_replies_cannot_rearm_it() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ready = ready();
         let mut sender = Sender::new(socket, Screen::default(), ready, 30);
         assert_eq!(sender.token, 9);
         sender.last = Instant::now() - SILENCE;
@@ -358,5 +386,115 @@ mod tests {
         assert!(escape(key));
         assert!(!escape(Input { flags: 0, ..key }));
         assert!(!escape(Input { first: 41, ..key }));
+    }
+
+    #[test]
+    #[ignore = "temporarily parks the desktop cursor; run in a trusted Terminal"]
+    fn remote_suppression() -> io::Result<()> {
+        // Dispatch in-memory events directly to the real callback. Nothing
+        // goes through CGEventPost or to an application on either Mac.
+        struct Restore(Point);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    mac::CGWarpMouseCursorPosition(self.0);
+                }
+            }
+        }
+        let _restore = Restore(mac::cursor_position().unwrap());
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let peer = UdpSocket::bind("127.0.0.1:0")?;
+        socket.connect(peer.local_addr()?)?;
+        peer.connect(socket.local_addr()?)?;
+        peer.set_read_timeout(Some(TICK))?;
+        let mut sender = Sender::new(socket, Screen::main()?, ready(), 30);
+        let dispatch = |sender: &mut Sender, input: Input| {
+            let event = mac::create_event(input, Point::default(), 2).unwrap();
+            unsafe {
+                let result = on_input(
+                    null_mut(),
+                    input.kind.into(),
+                    event,
+                    (&raw mut *sender).cast(),
+                );
+                mac::CFRelease(event);
+                result.is_null()
+            }
+        };
+        let entry = Input {
+            kind: MOVE,
+            first: -1,
+            second: 0,
+            flags: 0,
+        };
+        assert!(dispatch(&mut sender, entry));
+        assert!(matches!(receive(&peer)?.unwrap().0.body, Body::Enter(_)));
+        let parked = mac::cursor_position().unwrap();
+        let cmd = 1 << 20;
+        let mut expected = InputCounts::default();
+        for (kind, first, second, flags) in [
+            (MOVE, -12, 4, 0),
+            (LEFT_DOWN, 0, 1, 0),
+            (LEFT_DRAG, 3, 5, 0),
+            (LEFT_UP, 0, 1, 0),
+            (KEY_DOWN, 0, 0, 0),
+            (KEY_UP, 0, 0, 0),
+            (FLAGS, 55, 0, cmd),
+            (KEY_DOWN, 0, 0, cmd),
+            (KEY_UP, 0, 0, cmd),
+            (FLAGS, 55, 0, 0),
+            (SCROLL, -12, 7, 0),
+        ] {
+            if matches!(kind, MOVE | LEFT_DRAG) {
+                // Simulate drift independently of the event's deltas.
+                let displaced = Point {
+                    horizontal: parked.horizontal + 20.0,
+                    ..parked
+                };
+                assert_eq!(unsafe { mac::CGWarpMouseCursorPosition(displaced) }, 0);
+                assert_ne!(mac::cursor_position(), Some(parked));
+            }
+            let input = Input {
+                kind,
+                first,
+                second,
+                flags,
+            };
+            assert!(dispatch(&mut sender, input));
+            assert_eq!(mac::cursor_position(), Some(parked));
+            assert_eq!(receive(&peer)?.unwrap().0.body, Body::Input(input));
+            expected.record(kind);
+        }
+        assert_eq!(sender.captured, expected);
+        assert_eq!(sender.sent, expected);
+        let escape = Input {
+            kind: KEY_DOWN,
+            first: KEY_K,
+            second: 0,
+            flags: ESCAPE_MODIFIERS,
+        };
+        assert!(dispatch(&mut sender, escape));
+        assert_eq!(receive(&peer)?.unwrap().0.body, Body::Leave);
+        assert!(sender.cursor.is_none());
+        assert!(!dispatch(&mut sender, escape));
+
+        sender.hello = ready().token;
+        sender.reply(ready(), 30);
+        assert!(dispatch(&mut sender, entry));
+        sender.last = Instant::now() - SILENCE;
+        sender.deadline();
+        assert!(sender.cursor.is_none());
+        assert_eq!(sender.token, 0);
+
+        sender.hello = ready().token;
+        sender.reply(ready(), 30);
+        assert!(dispatch(&mut sender, entry));
+        sender.socket = UdpSocket::bind("127.0.0.1:0")?; // No destination.
+        let key = Input { flags: 0, ..escape };
+        assert!(dispatch(&mut sender, key));
+        assert!(sender.cursor.is_none());
+        assert_ne!(sender.captured, sender.sent);
+        assert_eq!(sender.sent, InputCounts::default());
+        Ok(())
     }
 }

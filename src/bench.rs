@@ -1,9 +1,32 @@
-use crate::proto::Body;
+use crate::proto::*;
 use crate::transport::{nonce, request};
 use std::io;
 use std::net::UdpSocket;
 
 pub const SAMPLES: usize = 10_000;
+
+// Keep the same per-crossing totals at the tap, socket and post boundaries.
+// No event contents, key codes, or coordinates.
+#[derive(Default, Debug, PartialEq)]
+pub struct InputCounts([u64; OTHER_DRAG as usize + 1]);
+
+impl InputCounts {
+    pub fn record(&mut self, kind: u8) {
+        self.0[kind as usize] += 1;
+    }
+
+    pub fn report(&self, label: &str) {
+        let count = |kind: u8| self.0[kind as usize];
+        eprintln!(
+            "{label}: move={} key_down={} key_up={} modifiers={} button_down={} button_up={} drag={} scroll={}",
+            count(MOVE), count(KEY_DOWN), count(KEY_UP), count(FLAGS),
+            count(LEFT_DOWN) + count(RIGHT_DOWN) + count(OTHER_DOWN),
+            count(LEFT_UP) + count(RIGHT_UP) + count(OTHER_UP),
+            count(LEFT_DRAG) + count(RIGHT_DRAG) + count(OTHER_DRAG),
+            count(SCROLL)
+        );
+    }
+}
 
 #[derive(Default)]
 pub struct Clock {

@@ -1,3 +1,4 @@
+use crate::bench::InputCounts;
 use crate::mac::{self, Point, Screen, SecureInput};
 use crate::proto::*;
 use crate::transport::{descriptor, nonce, now, receive, send, wait, SILENCE, TICK};
@@ -14,8 +15,7 @@ struct Control {
     held_keys: [bool; 128],
     held_buttons: [bool; 32],
     other_button: u32,
-    // Per-crossing totals only. Never log key codes, flags, or coordinates.
-    posted: [u64; OTHER_DRAG as usize + 1],
+    posted: InputCounts,
 }
 
 impl Control {
@@ -29,7 +29,7 @@ impl Control {
             held_keys: [false; 128],
             held_buttons: [false; 32],
             other_button: 2,
-            posted: [0; OTHER_DRAG as usize + 1],
+            posted: InputCounts::default(),
         }
     }
 
@@ -42,7 +42,7 @@ impl Control {
         }
         mac::post(input, self.point, self.other_button)?;
         let posted = now();
-        self.posted[input.kind as usize] += 1;
+        self.posted.record(input.kind);
         match input.kind {
             KEY_DOWN | KEY_UP | FLAGS => self.held_keys[input.first as usize] = mac::pressed(input),
             LEFT_DOWN | LEFT_UP | RIGHT_DOWN | RIGHT_UP | OTHER_DOWN | OTHER_UP => {
@@ -96,15 +96,7 @@ impl Drop for Control {
                 );
             }
         }
-        let count = |kind: u8| self.posted[kind as usize];
-        eprintln!(
-            "posted: move={} key_down={} key_up={} modifiers={} button_down={} button_up={} drag={} scroll={}",
-            count(MOVE), count(KEY_DOWN), count(KEY_UP), count(FLAGS),
-            count(LEFT_DOWN) + count(RIGHT_DOWN) + count(OTHER_DOWN),
-            count(LEFT_UP) + count(RIGHT_UP) + count(OTHER_UP),
-            count(LEFT_DRAG) + count(RIGHT_DRAG) + count(OTHER_DRAG),
-            count(SCROLL)
-        );
+        self.posted.report("posted");
     }
 }
 

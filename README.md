@@ -3,7 +3,8 @@
 Low-latency, zero-GUI keyboard and mouse sharing between Macs.
 
 > **S1 pre-alpha, macOS only.** Build from source. Two Macs exchanged timing probes
-> over a USB cable and Wi-Fi. Desktop input and idle CPU checks are still pending.
+> over a USB cable and Wi-Fi. The first cable test confirmed crossings both ways.
+> Local cursor suppression, keyboard, scrolling and idle CPU still need live verification.
 > No installer, background service, pairing or automatic failover yet.
 
 ## Why
@@ -149,10 +150,20 @@ The cause of the earlier 12 timeouts remains unknown. See
    last reply. Resume with `fg` on the mini. Do not change any network settings.
 4. Record the printed link, sample counts, timeouts, results, direction, and
    observed cursor and keyboard behavior. Do not record keystrokes or device identifiers.
-   The client reports counts by event type for each crossing and marks right-edge
-   returns. These counts show calls to `CGEventPost`. Check the visible result in
-   the test buffer separately. The sender reports the time since the last reply
-   when it releases control.
+   Compare `captured` and `sent` on the sender with `posted` on the client for
+   the same crossing. The sender counts events after entry. It consumes the escape
+   key locally. The client uses the final outward movement to return control.
+   Check the visible result separately because `posted` counts calls to `CGEventPost`.
+   The sender logs the time since the last reply and samples the local cursor
+   after parking, once per second and just before restoration. Offsets and
+   maximum sampled drift are in points relative to the parked position.
+
+To check suppression locally in a trusted Terminal, run
+`cargo test serve::tests::remote_suppression -- --ignored --nocapture`.
+This temporarily parks the real cursor and restores it on exit. The test passes
+synthetic events directly to the capture callback and checks the resulting
+packets on loopback. It sends no input to apps. A physical crossing still needs
+both Macs.
 
 `bench` reports nearest-rank p50/p95/p99 in milliseconds for 10,000 matched replies.
 It uses the same fixed-size transport as input. For send, receive, reply and arrival
