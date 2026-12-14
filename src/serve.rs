@@ -1,0 +1,358 @@
+use crate::bench::{report, Clock, SAMPLES};
+use crate::mac::{self, Handle, Parked, Point, Screen, SecureInput};
+use crate::proto::{Body, Input, Packet, KEY_DOWN, MOVE};
+use crate::transport::{nonce, now, receive, send, SILENCE, TICK};
+use std::io;
+use std::net::UdpSocket;
+use std::os::fd::AsRawFd;
+use std::ptr::null_mut;
+use std::time::{Duration, Instant};
+
+const ESCAPE_MODIFIERS: u64 = 0x1c0000;
+const KEY_K: i32 = 40;
+
+struct Sender {
+    socket: UdpSocket,
+    screen: Screen,
+    tap: Handle,
+    secure: SecureInput,
+    cursor: Option<Parked>,
+    last: Instant,
+    next_tick: Instant,
+    token: u64,
+    seq: u32,
+    last_ack: Option<u32>,
+    hello: u64,
+    clock: Clock,
+    samples: Vec<i128>,
+}
+
+impl Sender {
+    fn new(socket: UdpSocket, screen: Screen, ready: Packet, end: u64) -> Self {
+        let mut sender = Self {
+            socket,
+            screen,
+            tap: null_mut(),
+            secure: SecureInput::default(),
+            cursor: None,
+            last: Instant::now(),
+            next_tick: Instant::now() + TICK,
+            token: 0,
+            seq: 0,
+            last_ack: None,
+            hello: ready.token,
+            clock: Clock::default(),
+            samples: Vec::with_capacity(SAMPLES),
+        };
+        sender.reply(ready, end);
+        sender
+    }
+
+    fn transmit(&mut self, body: Body, stamp: u64) -> io::Result<()> {
+        let packet = Packet {
+            token: self.token,
+            seq: self.seq,
+            stamp,
+            body,
+        };
+        self.seq = self.seq.wrapping_add(1);
+        send(&self.socket, packet)
+    }
+
+    fn release(&mut self, reason: &str) {
+        if self.cursor.take().is_some() {
+            let _ = self.transmit(Body::Leave, 0);
+            eprintln!("local: {reason}");
+            report("input-to-post estimate", &mut self.samples);
+            self.samples.clear();
+        }
+        self.token = 0;
+        self.hello = 0;
+        self.clock = Clock::default();
+    }
+
+    fn handle(&mut self, input: Input, point: Point, stamp: u64) -> bool {
+        if self.cursor.is_some() && escape(input) {
+            self.release("escape");
+            return true;
+        }
+        if self.token == 0 {
+            return false;
+        }
+        if self.last.elapsed() >= SILENCE || self.secure.enabled() {
+            self.release("watchdog or Secure Input");
+            return false;
+        }
+        if self.cursor.is_none() {
+            let Some(row) = self.screen.entry(point, input) else {
+                return false;
+            };
+            let Ok(cursor) = Parked::new(point) else {
+                self.release("cannot park cursor");
+                return false;
+            };
+            self.cursor = Some(cursor);
+            self.seq = 0;
+            self.last_ack = None;
+            self.hello = 0;
+            if self.transmit(Body::Enter(row), 0).is_err() {
+                self.release("entry failed");
+                return false;
+            }
+            eprintln!("remote: Control+Option+Command+K to return");
+        } else if self.transmit(Body::Input(input), stamp).is_err() {
+            self.release("send failed");
+            return false;
+        }
+        true
+    }
+
+    fn reply(&mut self, packet: Packet, end: u64) {
+        if self.cursor.is_some() && self.last.elapsed() >= SILENCE {
+            self.release("late reply");
+            return;
+        }
+        match packet.body {
+            Body::Ready { cookie, time }
+                if self.cursor.is_none()
+                    && packet.token == self.hello
+                    && packet.stamp <= end
+                    && end - packet.stamp < SILENCE.as_nanos() as u64 =>
+            {
+                self.hello = 0;
+                self.token = cookie;
+                self.last = Instant::now();
+                self.clock.calibrate(packet.stamp, time, time, end);
+            }
+            Body::Back if packet.token == self.token => self.release("peer returned control"),
+            Body::Ack(posted)
+                if self.cursor.is_some()
+                    && packet.token == self.token
+                    && packet.seq < self.seq
+                    && self.last_ack.is_none_or(|last| packet.seq > last) =>
+            {
+                self.last = Instant::now();
+                self.last_ack = Some(packet.seq);
+                if posted != 0 && self.samples.len() < SAMPLES {
+                    if let Some(elapsed) = self.clock.elapsed(packet.stamp, posted) {
+                        self.samples.push(elapsed);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn deadline(&mut self) -> Duration {
+        let time = Instant::now();
+        if self.token != 0 && time.duration_since(self.last) >= SILENCE {
+            self.release("two seconds without a reply");
+        }
+        if time >= self.next_tick {
+            self.next_tick = time + TICK;
+            if self.secure.enabled() {
+                self.release("Secure Input");
+            } else if self.cursor.is_some() {
+                if self.transmit(Body::Beat, 0).is_err() {
+                    self.release("heartbeat failed");
+                }
+            } else {
+                self.hello = nonce();
+                let _ = send(
+                    &self.socket,
+                    Packet {
+                        token: self.hello,
+                        seq: 0,
+                        stamp: now(),
+                        body: Body::Hello,
+                    },
+                );
+            }
+        }
+        let deadline = if self.token == 0 {
+            self.next_tick
+        } else {
+            self.next_tick.min(self.last + SILENCE)
+        };
+        deadline.saturating_duration_since(Instant::now())
+    }
+}
+
+fn escape(input: Input) -> bool {
+    input.kind == KEY_DOWN
+        && input.first == KEY_K
+        && input.flags & ESCAPE_MODIFIERS == ESCAPE_MODIFIERS
+}
+
+unsafe extern "C" fn on_input(_: Handle, kind: u32, event: Handle, data: Handle) -> Handle {
+    let sender = &mut *data.cast::<Sender>();
+    if kind == 0xffff_fffe || kind == 0xffff_ffff {
+        sender.release("event tap disabled");
+        mac::CGEventTapEnable(sender.tap, true);
+    } else if !event.is_null()
+        && !mac::stopping()
+        && (sender.cursor.is_some() || kind == u32::from(MOVE))
+    {
+        let (input, point, stamp) = mac::read(kind as u8, event);
+        if sender.handle(input, point, stamp) {
+            return null_mut();
+        }
+    }
+    event
+}
+
+#[repr(C)]
+struct DescriptorContext {
+    version: isize,
+    info: Handle,
+    retain: Handle,
+    release: Handle,
+    describe: Handle,
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFRunLoopDefaultMode: Handle;
+    fn CFRunLoopGetCurrent() -> Handle;
+    fn CFRunLoopAddSource(run_loop: Handle, source: Handle, mode: Handle);
+    fn CFRunLoopRunInMode(mode: Handle, seconds: f64, return_after_source: u8) -> i32;
+    fn CFMachPortCreateRunLoopSource(allocator: Handle, port: Handle, order: isize) -> Handle;
+    fn CFMachPortInvalidate(port: Handle);
+    fn CFFileDescriptorCreate(
+        allocator: Handle,
+        fd: i32,
+        close: u8,
+        callback: unsafe extern "C" fn(Handle, usize, Handle),
+        context: *const DescriptorContext,
+    ) -> Handle;
+    fn CFFileDescriptorEnableCallBacks(fd: Handle, mask: usize);
+    fn CFFileDescriptorCreateRunLoopSource(allocator: Handle, fd: Handle, order: isize) -> Handle;
+    fn CFFileDescriptorInvalidate(fd: Handle);
+}
+
+unsafe extern "C" fn on_reply(fd: Handle, _: usize, data: Handle) {
+    let sender = &mut *data.cast::<Sender>();
+    match receive(&sender.socket) {
+        Ok(Some((packet, end))) => sender.reply(packet, end),
+        Ok(None) => {}
+        Err(_) => sender.release("socket error"),
+    }
+    CFFileDescriptorEnableCallBacks(fd, 1);
+}
+
+struct Sources {
+    tap: Handle,
+    fd: Handle,
+}
+
+impl Drop for Sources {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.fd.is_null() {
+                CFFileDescriptorInvalidate(self.fd);
+                mac::CFRelease(self.fd);
+            }
+            CFMachPortInvalidate(self.tap);
+            mac::CFRelease(self.tap);
+        }
+    }
+}
+
+unsafe fn add_source(source: Handle) -> io::Result<()> {
+    if source.is_null() {
+        return Err(io::Error::other("cannot create run loop source"));
+    }
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
+    mac::CFRelease(source);
+    Ok(())
+}
+
+pub fn run(socket: UdpSocket, ready: Packet, end: u64) -> io::Result<()> {
+    let mut sender = Sender::new(socket, Screen::main()?, ready, end);
+    let data = (&raw mut sender).cast();
+    let context = DescriptorContext {
+        version: 0,
+        info: data,
+        retain: null_mut(),
+        release: null_mut(),
+        describe: null_mut(),
+    };
+    unsafe {
+        sender.tap = mac::create_tap(on_input, data);
+        if sender.tap.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot create active event tap; check Accessibility and Input Monitoring",
+            ));
+        }
+        let sources = Sources {
+            tap: sender.tap,
+            fd: CFFileDescriptorCreate(
+                null_mut(),
+                sender.socket.as_raw_fd(),
+                0,
+                on_reply,
+                &context,
+            ),
+        };
+        if sources.fd.is_null() {
+            return Err(io::Error::other("cannot watch UDP socket"));
+        }
+        add_source(CFMachPortCreateRunLoopSource(null_mut(), sender.tap, 0))?;
+        add_source(CFFileDescriptorCreateRunLoopSource(
+            null_mut(),
+            sources.fd,
+            0,
+        ))?;
+        CFFileDescriptorEnableCallBacks(sources.fd, 1);
+        mac::CGEventTapEnable(sender.tap, true);
+        while !mac::stopping() {
+            let timeout = sender.deadline();
+            let status = CFRunLoopRunInMode(kCFRunLoopDefaultMode, timeout.as_secs_f64(), 1);
+            if matches!(status, 1 | 2) {
+                break;
+            }
+        }
+        sender.release("shutdown");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_disarms_capture_and_old_replies_cannot_rearm_it() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ready = Packet {
+            token: 4,
+            seq: 0,
+            stamp: 10,
+            body: Body::Ready {
+                cookie: 9,
+                time: 20,
+            },
+        };
+        let mut sender = Sender::new(socket, Screen::default(), ready, 30);
+        assert_eq!(sender.token, 9);
+        sender.last = Instant::now() - SILENCE;
+        sender.deadline();
+        assert_eq!(sender.token, 0);
+        sender.reply(ready, 31);
+        assert_eq!(sender.token, 0);
+    }
+
+    #[test]
+    fn escape_requires_the_chord() {
+        let key = Input {
+            kind: KEY_DOWN,
+            first: KEY_K,
+            second: 0,
+            flags: ESCAPE_MODIFIERS,
+        };
+        assert!(escape(key));
+        assert!(!escape(Input { flags: 0, ..key }));
+        assert!(!escape(Input { first: 41, ..key }));
+    }
+}

@@ -1,0 +1,346 @@
+use crate::proto::*;
+use std::ffi::c_void;
+use std::io;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub type Handle = *mut c_void;
+pub type Callback = unsafe extern "C" fn(Handle, u32, Handle, Handle) -> Handle;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Point {
+    pub horizontal: f64,
+    pub vertical: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Screen {
+    origin: Point,
+    width: f64,
+    height: f64,
+}
+
+const SESSION: u32 = 1;
+const CLICK_COUNT: u32 = 1;
+const BUTTON: u32 = 3;
+const DELTA_X: u32 = 4;
+const DELTA_Y: u32 = 5;
+const REPEAT: u32 = 8;
+const KEYCODE: u32 = 9;
+const PIXEL_VERTICAL: u32 = 96;
+const PIXEL_HORIZONTAL: u32 = 97;
+const HID: u32 = 0;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGPreflightPostEventAccess() -> bool;
+    fn CGSessionCopyCurrentDictionary() -> Handle;
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayBounds(display: u32) -> Screen;
+    fn CGDisplayHideCursor(display: u32) -> i32;
+    fn CGDisplayShowCursor(display: u32) -> i32;
+    fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
+    fn CGWarpMouseCursorPosition(point: Point) -> i32;
+    fn CGEventGetTimestamp(event: Handle) -> u64;
+    fn CGEventGetLocation(event: Handle) -> Point;
+    fn CGEventGetFlags(event: Handle) -> u64;
+    fn CGEventGetIntegerValueField(event: Handle, field: u32) -> i64;
+    fn CGEventSetIntegerValueField(event: Handle, field: u32, value: i64);
+    fn CGEventSetFlags(event: Handle, flags: u64);
+    fn CGEventSetType(event: Handle, kind: u32);
+    fn CGEventSetLocation(event: Handle, point: Point);
+    fn CGEventCreateKeyboardEvent(source: Handle, key: u16, down: bool) -> Handle;
+    fn CGEventCreateMouseEvent(source: Handle, kind: u32, point: Point, button: u32) -> Handle;
+    fn CGEventCreateScrollWheelEvent2(
+        source: Handle,
+        units: u32,
+        wheels: u32,
+        vertical: i32,
+        horizontal: i32,
+        third: i32,
+    ) -> Handle;
+    fn CGEventPost(location: u32, event: Handle);
+    fn CGEventTapCreate(
+        location: u32,
+        place: u32,
+        options: u32,
+        mask: u64,
+        callback: Callback,
+        data: Handle,
+    ) -> Handle;
+    pub fn CGEventTapEnable(tap: Handle, enabled: bool);
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    pub fn CFRelease(value: Handle);
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+}
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    fn IsSecureEventInputEnabled() -> u8;
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: i32) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+pub fn stopping() -> bool {
+    STOP.load(Ordering::Relaxed)
+}
+
+pub fn interactive() -> io::Result<()> {
+    unsafe {
+        let status =
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status));
+        }
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            if libc::signal(signal, stop as *const () as _) == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn check(capture: bool) -> io::Result<()> {
+    unsafe {
+        let session = CGSessionCopyCurrentDictionary();
+        if session.is_null() {
+            return Err(io::Error::other(
+                "no graphical session; run in the logged-in user's Terminal",
+            ));
+        }
+        CFRelease(session);
+        let accessibility = AXIsProcessTrusted() != 0 && CGPreflightPostEventAccess();
+        let monitoring = capture && CGPreflightListenEventAccess();
+        eprintln!("Accessibility={accessibility}");
+        if capture {
+            eprintln!("Input Monitoring={monitoring}");
+        }
+        if !accessibility || (capture && !monitoring) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+                "stop: grant the missing permissions in System Settings > Privacy & Security, then relaunch (see README)"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct SecureInput(bool);
+
+impl SecureInput {
+    pub fn enabled(&mut self) -> bool {
+        let enabled = unsafe { IsSecureEventInputEnabled() != 0 };
+        if enabled != self.0 {
+            eprintln!(
+                "Secure Input {}",
+                if enabled {
+                    "on: returning control"
+                } else {
+                    "off"
+                }
+            );
+            self.0 = enabled;
+        }
+        enabled
+    }
+}
+
+impl Screen {
+    pub fn main() -> io::Result<Self> {
+        let screen = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        if screen.width < 16.0 || screen.height < 2.0 {
+            return Err(io::Error::other("no usable main display"));
+        }
+        Ok(screen)
+    }
+
+    pub fn entry(&self, point: Point, input: Input) -> Option<u16> {
+        if input.kind != MOVE || input.first >= 0 || point.horizontal > self.origin.horizontal + 0.5
+        {
+            return None;
+        }
+        let fraction = (point.vertical - self.origin.vertical) / (self.height - 1.0);
+        Some((fraction.clamp(0.0, 1.0) * f64::from(u16::MAX)).round() as u16)
+    }
+
+    pub fn arrival(&self, row: u16) -> Point {
+        Point {
+            horizontal: self.origin.horizontal + self.width - 8.0,
+            vertical: self.origin.vertical
+                + f64::from(row) * (self.height - 1.0) / f64::from(u16::MAX),
+        }
+    }
+
+    pub fn motion(&self, point: &mut Point, input: Input) -> bool {
+        let right = self.origin.horizontal + self.width - 1.0;
+        point.horizontal =
+            (point.horizontal + f64::from(input.first)).clamp(self.origin.horizontal, right);
+        point.vertical = (point.vertical + f64::from(input.second)).clamp(
+            self.origin.vertical,
+            self.origin.vertical + self.height - 1.0,
+        );
+        input.first > 0 && point.horizontal >= right
+    }
+}
+
+pub struct Parked {
+    display: u32,
+    restore: Point,
+}
+
+impl Parked {
+    pub fn new(mut point: Point) -> io::Result<Self> {
+        unsafe {
+            let display = CGMainDisplayID();
+            point.horizontal = CGDisplayBounds(display).origin.horizontal + 8.0;
+            if CGDisplayHideCursor(display) != 0 {
+                return Err(io::Error::other("cannot hide cursor"));
+            }
+            let guard = Self {
+                display,
+                restore: point,
+            };
+            if CGAssociateMouseAndMouseCursorPosition(0) != 0
+                || CGWarpMouseCursorPosition(point) != 0
+            {
+                return Err(io::Error::other("cannot park cursor"));
+            }
+            Ok(guard)
+        }
+    }
+}
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        unsafe {
+            CGWarpMouseCursorPosition(self.restore);
+            CGAssociateMouseAndMouseCursorPosition(1);
+            CGDisplayShowCursor(self.display);
+        }
+    }
+}
+
+pub unsafe fn create_tap(callback: Callback, data: Handle) -> Handle {
+    let mask = INPUTS.iter().fold(0u64, |mask, kind| mask | (1 << kind));
+    CGEventTapCreate(SESSION, 0, 0, mask, callback, data)
+}
+
+pub unsafe fn read(kind: u8, event: Handle) -> (Input, Point, u64) {
+    let field = |key| CGEventGetIntegerValueField(event, key) as i32;
+    let (first, second) = match kind {
+        MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG => (field(DELTA_X), field(DELTA_Y)),
+        SCROLL => (field(PIXEL_VERTICAL), field(PIXEL_HORIZONTAL)),
+        KEY_DOWN | KEY_UP => (field(KEYCODE), field(REPEAT)),
+        FLAGS => (field(KEYCODE), 0),
+        _ => (field(BUTTON), field(CLICK_COUNT)),
+    };
+    (
+        Input {
+            kind,
+            first,
+            second,
+            flags: CGEventGetFlags(event),
+        },
+        CGEventGetLocation(event),
+        CGEventGetTimestamp(event),
+    )
+}
+
+pub fn pressed(input: Input) -> bool {
+    if input.kind != FLAGS {
+        return matches!(input.kind, KEY_DOWN | LEFT_DOWN | RIGHT_DOWN | OTHER_DOWN);
+    }
+    let bit = match input.first {
+        54 | 55 => 20,
+        56 | 60 => 17,
+        57 => 16,
+        58 | 61 => 19,
+        59 | 62 => 18,
+        63 => 23,
+        _ => return false,
+    };
+    input.flags & (1 << bit) != 0
+}
+
+pub fn post(input: Input, point: Point, other_button: u32) -> io::Result<()> {
+    unsafe {
+        let event = match input.kind {
+            KEY_DOWN | KEY_UP | FLAGS => {
+                CGEventCreateKeyboardEvent(null_mut(), input.first as u16, pressed(input))
+            }
+            SCROLL => {
+                CGEventCreateScrollWheelEvent2(null_mut(), 0, 2, input.first, input.second, 0)
+            }
+            kind => {
+                let button = match kind {
+                    MOVE | LEFT_DRAG => 0,
+                    RIGHT_DRAG => 1,
+                    OTHER_DRAG => other_button,
+                    _ => input.first as u32,
+                };
+                CGEventCreateMouseEvent(null_mut(), kind.into(), point, button)
+            }
+        };
+        if event.is_null() {
+            return Err(io::Error::other("cannot create input event"));
+        }
+        match input.kind {
+            KEY_DOWN | KEY_UP => CGEventSetIntegerValueField(event, REPEAT, input.second.into()),
+            FLAGS => CGEventSetType(event, FLAGS.into()),
+            SCROLL => CGEventSetLocation(event, point),
+            MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG => {
+                CGEventSetIntegerValueField(event, DELTA_X, input.first.into());
+                CGEventSetIntegerValueField(event, DELTA_Y, input.second.into());
+            }
+            _ => CGEventSetIntegerValueField(event, CLICK_COUNT, input.second.into()),
+        }
+        CGEventSetFlags(event, input.flags);
+        CGEventPost(HID, event);
+        CFRelease(event);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edges_require_outward_motion() {
+        let screen = Screen {
+            origin: Point::default(),
+            width: 100.0,
+            height: 101.0,
+        };
+        let mut input = Input {
+            kind: MOVE,
+            first: 1,
+            second: -200,
+            flags: 0,
+        };
+        assert_eq!(screen.entry(Point::default(), input), None);
+        input.first = -1;
+        assert_eq!(screen.entry(Point::default(), input), Some(0));
+        let mut point = screen.arrival(65535);
+        assert_eq!(point.vertical, 100.0);
+        assert!(!screen.motion(&mut point, input));
+        assert_eq!(point.vertical, 0.0);
+        input.first = 100;
+        assert!(screen.motion(&mut point, input));
+        assert_eq!(point.horizontal, 99.0);
+    }
+}
