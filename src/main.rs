@@ -19,8 +19,8 @@ kopru bench --peer IP [--peer IP]...
 kopru bench --wifi [--listen] --peer IP --timeline NEW.csv [--samples N] [--interval-ms 4]
   [--service none|vo|rv] [--dscp 0|46|48] [--copies 1|2|3] [--spacing-ms 0|1|2]
   [--warm-hz 0|100..200] [--qos interactive|default] [--multipath --peer IP%awdl0]
-kopru serve --peer IP [--peer IP]... [--check]
-kopru client --peer IP [--peer IP]... [--bench-only | --check]
+kopru serve --peer IP [--peer IP]... [--check] [wireless options]
+kopru client --peer IP [--peer IP]... [--bench-only | --check] [wireless options]
 Use the local interface suffix for scoped IPv6, e.g. fe80::2%en13.";
 
 fn invalid() -> io::Error {
@@ -127,8 +127,8 @@ fn run() -> io::Result<()> {
             "--check" if matches!(command.as_str(), "serve" | "client") && !bench_only => {
                 check = true
             }
-            _ if command == "bench" => {
-                needs_wifi = true;
+            _ if matches!(command.as_str(), "bench" | "serve" | "client") => {
+                needs_wifi |= command == "bench";
                 options.parse(&arg, &mut args)?;
             }
             _ => return Err(invalid()),
@@ -150,7 +150,7 @@ fn run() -> io::Result<()> {
             return Ok(());
         }
     }
-    if needs_wifi && !wireless {
+    if (needs_wifi && !wireless) || (options.multipath && peers.len() != 2) {
         return Err(invalid());
     }
     if options.interactive {
@@ -163,8 +163,13 @@ fn run() -> io::Result<()> {
     }
     eprintln!("{}", proto::SECURITY);
     let mut sockets = Vec::new();
+    let mut kinds = Vec::new();
     for link in links::list()? {
         for &peer in peers.iter().filter(|peer| link.matches(**peer)) {
+            let wifi = matches!(link.kind, Kind::Wifi | Kind::Awdl);
+            if options.multipath && !wifi {
+                continue;
+            }
             let path = describe(&link, peer);
             let socket = match open(&link, peer, command == "client") {
                 Ok(socket) => socket,
@@ -173,8 +178,13 @@ fn run() -> io::Result<()> {
                     continue;
                 }
             };
-            if command == "client" {
-                eprintln!("listening: {path} (bench-only={bench_only})");
+            if wifi && command != "bench" {
+                options.configure(&socket)?;
+                eprintln!("wireless: {options:?}");
+            }
+            if command == "client" || options.multipath {
+                eprintln!("bound: {path} (bench-only={bench_only})");
+                kinds.push(link.kind);
                 sockets.push(socket);
                 continue;
             }
@@ -189,7 +199,16 @@ fn run() -> io::Result<()> {
                     return if command == "bench" {
                         bench::run(&socket)
                     } else {
-                        serve::run(socket, reply, end)
+                        serve::run(
+                            vec![socket],
+                            reply,
+                            end,
+                            if wifi {
+                                options
+                            } else {
+                                wifi::Options::default()
+                            },
+                        )
                     };
                 }
                 Err(error) => eprintln!("{path}: {error}"),
@@ -201,7 +220,19 @@ fn run() -> io::Result<()> {
             "no usable path to explicit peer; check kopru links and client",
         ));
     }
-    client::run(sockets, bench_only)
+    if options.multipath {
+        if kinds != [Kind::Wifi, Kind::Awdl] {
+            return Err(io::Error::other(
+                "multipath requires one infra and one AWDL peer",
+            ));
+        }
+        if command == "serve" {
+            let (reply, end) = request(&sockets[0], nonce(), 0, Body::Hello)
+                .or_else(|_| request(&sockets[1], nonce(), 0, Body::Hello))?;
+            return serve::run(sockets, reply, end, options);
+        }
+    }
+    client::run(sockets, bench_only, options.multipath)
 }
 
 fn main() -> std::process::ExitCode {

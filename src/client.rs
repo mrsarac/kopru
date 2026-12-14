@@ -163,7 +163,7 @@ struct Receiver {
 }
 
 impl Receiver {
-    fn cancel(&mut self, sockets: &[UdpSocket]) {
+    fn cancel(&mut self, sockets: &[UdpSocket], multipath: bool) {
         self.offer = None;
         if let Some(control) = self.active.take() {
             let packet = Packet {
@@ -172,7 +172,7 @@ impl Receiver {
                 stamp: 0,
                 body: Body::Back,
             };
-            let _ = send(&sockets[control.index], packet);
+            let _ = reply(sockets, control.index, multipath, packet);
         }
     }
 
@@ -271,7 +271,19 @@ impl Receiver {
     }
 }
 
-pub fn run(sockets: Vec<UdpSocket>, bench_only: bool) -> io::Result<()> {
+fn reply(paths: &[UdpSocket], index: usize, multipath: bool, packet: Packet) -> io::Result<()> {
+    if !multipath {
+        return send(&paths[index], packet);
+    }
+    debug_assert_eq!(paths.len(), 2);
+    if packet.body == Body::Back {
+        crate::wifi::broadcast(paths, packet)
+    } else {
+        send(&paths[index], packet).or_else(|_| send(&paths[1 - index], packet))
+    }
+}
+
+pub fn run(sockets: Vec<UdpSocket>, bench_only: bool, multipath: bool) -> io::Result<()> {
     let screen = if bench_only {
         None
     } else {
@@ -292,7 +304,7 @@ pub fn run(sockets: Vec<UdpSocket>, bench_only: bool) -> io::Result<()> {
                 .as_ref()
                 .is_some_and(|control| control.last.elapsed() >= SILENCE)
         {
-            receiver.cancel(&sockets);
+            receiver.cancel(&sockets, multipath);
         }
         for (index, socket) in sockets.iter().enumerate() {
             if fds[index].revents == 0 || mac::stopping() {
@@ -322,14 +334,17 @@ pub fn run(sockets: Vec<UdpSocket>, bench_only: bool) -> io::Result<()> {
                     sent: now(),
                 }
             } else if let Some(display) = screen.filter(|_| !blocked) {
-                let Some(response) = receiver.handle(index, packet, display, received)? else {
+                // Only an explicitly configured infra + AWDL pair shares a
+                // cookie and sequence. Other configured peers stay isolated.
+                let path = if multipath { 0 } else { index };
+                let Some(response) = receiver.handle(path, packet, display, received)? else {
                     continue;
                 };
                 if response == Body::Back
                     && receiver
                         .active
                         .as_ref()
-                        .is_some_and(|control| control.matches(index, packet))
+                        .is_some_and(|control| control.matches(path, packet))
                 {
                     receiver.active = None;
                 }
@@ -337,13 +352,17 @@ pub fn run(sockets: Vec<UdpSocket>, bench_only: bool) -> io::Result<()> {
             } else {
                 continue;
             };
-            if let Err(error) = send(socket, Packet { body, ..packet }) {
-                receiver.cancel(&sockets);
+            if let Err(error) = reply(&sockets, index, multipath, Packet { body, ..packet }) {
+                if packet.body == Body::Ping {
+                    // Optional timing probes never change control ownership.
+                    continue;
+                }
+                receiver.cancel(&sockets, multipath);
                 eprintln!("send: {error}");
             }
         }
     }
-    receiver.cancel(&sockets);
+    receiver.cancel(&sockets, multipath);
     Ok(())
 }
 

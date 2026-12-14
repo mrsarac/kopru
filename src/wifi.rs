@@ -133,8 +133,12 @@ pub struct Schedule {
 }
 
 pub fn broadcast(paths: &[UdpSocket], packet: Packet) -> io::Result<()> {
-    let mut result = Err(io::Error::other("no path"));
-    for socket in paths {
+    let Some((first, rest)) = paths.split_first() else {
+        return Err(io::Error::other("no path"));
+    };
+    let mut result = send(first, packet);
+    for socket in rest {
+        // Always attempt both paths. One successful send is sufficient.
         result = result.or(send(socket, packet));
     }
     result
@@ -214,5 +218,102 @@ impl Schedule {
             deadline = deadline.min(*due);
         }
         deadline
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::receive;
+
+    fn pair() -> (UdpSocket, UdpSocket) {
+        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        a.connect(b.local_addr().unwrap()).unwrap();
+        b.connect(a.local_addr().unwrap()).unwrap();
+        b.set_nonblocking(true).unwrap();
+        (a, b)
+    }
+
+    fn read(socket: &UdpSocket) -> Packet {
+        let mut fds = [crate::transport::descriptor(socket)];
+        crate::transport::wait(&mut fds, Duration::from_secs(1)).unwrap();
+        receive(socket).unwrap().unwrap().0
+    }
+
+    fn ping() -> Packet {
+        Packet {
+            token: 1,
+            seq: 7,
+            stamp: 42,
+            body: Body::Ping,
+        }
+    }
+
+    #[test]
+    fn immediate_copies_use_both_paths_and_preserve_ids() {
+        let (a, b) = pair();
+        let (c, d) = pair();
+        let mut schedule = Schedule::new(Options {
+            copies: 3,
+            multipath: true,
+            ..Default::default()
+        });
+        schedule.submit(&[a, c], ping()).unwrap();
+        for socket in [b, d] {
+            for _ in 0..3 {
+                assert_eq!(read(&socket), ping());
+            }
+            assert!(receive(&socket).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn delayed_copies_and_keep_warm_are_active_only() {
+        let (a, b) = pair();
+        let sockets = [a];
+        let mut schedule = Schedule::new(Options {
+            copies: 3,
+            spacing_ms: 2,
+            warm_hz: 125,
+            ..Default::default()
+        });
+        let idle = Instant::now() + Duration::from_secs(1);
+        assert_eq!(schedule.service(&sockets, idle), idle);
+        schedule.start(9);
+        schedule.submit(&sockets, ping()).unwrap();
+        let first = schedule.queues[0][0].0;
+        assert_eq!(schedule.queues[1][0].0 - first, Duration::from_millis(2));
+        assert_eq!(read(&b), ping());
+        assert!(receive(&b).unwrap().is_none());
+        // Advance the scheduled deadlines without sleeping in the test.
+        schedule.queues[0][0].0 = Instant::now();
+        schedule.queues[1][0].0 = idle;
+        schedule.warm.as_mut().unwrap().0 = Instant::now();
+        assert!(schedule.service(&sockets, idle) < idle);
+        assert_eq!(read(&b), ping());
+        let probe = read(&b);
+        assert_eq!((probe.token, probe.seq, probe.body), (9, 0, Body::Ping));
+        schedule.stop();
+        assert_eq!(schedule.service(&sockets, idle), idle);
+        assert!(schedule.queues.iter().all(VecDeque::is_empty));
+        assert!(receive(&b).unwrap().is_none());
+    }
+
+    #[test]
+    fn bounds_experimental_settings() {
+        for (flag, value) in [
+            ("--copies", "0"),
+            ("--copies", "4"),
+            ("--spacing-ms", "3"),
+            ("--service", "unknown"),
+            ("--dscp", "255"),
+            ("--warm-hz", "201"),
+            ("--qos", "unknown"),
+        ] {
+            assert!(Options::default()
+                .parse(flag, &mut std::iter::once(value.to_owned()))
+                .is_err());
+        }
     }
 }
