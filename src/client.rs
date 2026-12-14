@@ -14,6 +14,8 @@ struct Control {
     held_keys: [bool; 128],
     held_buttons: [bool; 32],
     other_button: u32,
+    // Per-crossing totals only. Never log key codes, flags, or coordinates.
+    posted: [u64; OTHER_DRAG as usize + 1],
 }
 
 impl Control {
@@ -27,6 +29,7 @@ impl Control {
             held_keys: [false; 128],
             held_buttons: [false; 32],
             other_button: 2,
+            posted: [0; OTHER_DRAG as usize + 1],
         }
     }
 
@@ -34,10 +37,12 @@ impl Control {
         if matches!(input.kind, MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG)
             && screen.motion(&mut self.point, input)
         {
+            eprintln!("return: right edge");
             return Ok(Body::Back);
         }
         mac::post(input, self.point, self.other_button)?;
         let posted = now();
+        self.posted[input.kind as usize] += 1;
         match input.kind {
             KEY_DOWN | KEY_UP | FLAGS => self.held_keys[input.first as usize] = mac::pressed(input),
             LEFT_DOWN | LEFT_UP | RIGHT_DOWN | RIGHT_UP | OTHER_DOWN | OTHER_UP => {
@@ -91,6 +96,15 @@ impl Drop for Control {
                 );
             }
         }
+        let count = |kind: u8| self.posted[kind as usize];
+        eprintln!(
+            "posted: move={} key_down={} key_up={} modifiers={} button_down={} button_up={} drag={} scroll={}",
+            count(MOVE), count(KEY_DOWN), count(KEY_UP), count(FLAGS),
+            count(LEFT_DOWN) + count(RIGHT_DOWN) + count(OTHER_DOWN),
+            count(LEFT_UP) + count(RIGHT_UP) + count(OTHER_UP),
+            count(LEFT_DRAG) + count(RIGHT_DRAG) + count(OTHER_DRAG),
+            count(SCROLL)
+        );
     }
 }
 
@@ -149,6 +163,7 @@ impl Receiver {
                     0,
                 )?;
                 self.active = Some(Control::new(index, packet.token, point));
+                eprintln!("entry: posted");
                 return Ok(Body::Ack(0));
             }
             return Ok(Body::Back);
@@ -177,6 +192,7 @@ pub fn run(sockets: Vec<UdpSocket>, bench_only: bool) -> io::Result<()> {
     };
     let mut receiver = Receiver::default();
     let mut fds: Vec<_> = sockets.iter().map(descriptor).collect();
+    let mut last_ping = vec![(0, 0u32); sockets.len()];
     while !mac::stopping() {
         let timeout = receiver.active.as_ref().map_or(TICK, |control| {
             TICK.min(SILENCE.saturating_sub(control.last.elapsed()))
@@ -202,6 +218,18 @@ pub fn run(sockets: Vec<UdpSocket>, bench_only: bool) -> io::Result<()> {
                 Err(error) => return Err(error),
             };
             let body = if packet.body == Body::Ping {
+                if bench_only && packet.seq != 0 {
+                    let (token, seq) = last_ping[index];
+                    let expected = if token == packet.token {
+                        seq.wrapping_add(1)
+                    } else {
+                        1
+                    };
+                    if packet.seq != expected {
+                        eprintln!("ping sequence: expected={expected} received={}", packet.seq);
+                    }
+                    last_ping[index] = (packet.token, packet.seq);
+                }
                 Body::Pong {
                     received,
                     sent: now(),

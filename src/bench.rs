@@ -70,7 +70,10 @@ pub fn run(socket: &UdpSocket) -> io::Result<()> {
                 round_trips.push(i128::from(end - reply.stamp));
                 arrivals.push(i128::from(received) - i128::from(reply.stamp));
             }
-            Err(error) if error.kind() == io::ErrorKind::TimedOut && missed < 100 => missed += 1,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut && missed < 100 => {
+                missed += 1;
+                eprintln!("bench timeout: seq={seq}");
+            }
             Err(error) => return Err(error),
         }
         if round_trips.len() == SAMPLES {

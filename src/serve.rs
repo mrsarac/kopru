@@ -60,9 +60,13 @@ impl Sender {
     }
 
     fn release(&mut self, reason: &str) {
+        let silence = self.last.elapsed();
         if self.cursor.take().is_some() {
             let _ = self.transmit(Body::Leave, 0);
-            eprintln!("local: {reason}");
+            eprintln!(
+                "local: {reason} (last reply {:.3} ms ago)",
+                silence.as_secs_f64() * 1e3
+            );
             report("input-to-post estimate", &mut self.samples);
             self.samples.clear();
         }

@@ -115,6 +115,9 @@ pub fn request(socket: &UdpSocket, token: u64, seq: u32, body: Body) -> io::Resu
             {
                 return Ok((reply, end));
             }
+            if reply.token == token && reply.seq < seq && matches!(reply.body, Body::Pong { .. }) {
+                eprintln!("late pong: seq={} waiting_for={seq}", reply.seq);
+            }
         }
     }
     Err(io::Error::new(
