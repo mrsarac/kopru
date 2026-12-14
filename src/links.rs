@@ -100,12 +100,47 @@ impl Link {
     }
 }
 
-fn en_kind(fd: RawFd, name: &str) -> Kind {
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    fn IOBSDNameMatching(port: u32, options: u32, name: *const libc::c_char) -> *mut libc::c_void;
+    fn IOServiceGetMatchingService(port: u32, matching: *mut libc::c_void) -> u32;
+    fn IORegistryEntryGetParentEntry(
+        entry: u32,
+        plane: *const libc::c_char,
+        parent: *mut u32,
+    ) -> i32;
+    fn IOObjectConformsTo(object: u32, class: *const libc::c_char) -> i32;
+    fn IOObjectRelease(object: u32) -> i32;
+}
+
+fn has_ncm_driver(name: &CStr) -> bool {
+    unsafe {
+        let matching = IOBSDNameMatching(0, 0, name.as_ptr());
+        if matching.is_null() {
+            return false;
+        }
+        let interface = IOServiceGetMatchingService(0, matching);
+        if interface == 0 {
+            return false;
+        }
+        let mut driver = 0;
+        let result = IORegistryEntryGetParentEntry(interface, c"IOService".as_ptr(), &mut driver);
+        IOObjectRelease(interface);
+        if result != 0 {
+            return false;
+        }
+        let ncm = IOObjectConformsTo(driver, c"AppleUSBNCMData".as_ptr()) != 0;
+        IOObjectRelease(driver);
+        ncm
+    }
+}
+
+fn en_kind(fd: RawFd, name: &CStr) -> Kind {
     const SIOCGIFFUNCTIONALTYPE: libc::c_ulong = 0xc02069ad;
     const SIOCGIFDIRECTLINK: libc::c_ulong = 0xc02069de;
     const IFRTYPE_FUNCTIONAL_WIFI_INFRA: u32 = 3;
     let mut req: libc::ifreq = unsafe { mem::zeroed() };
-    for (out, byte) in req.ifr_name.iter_mut().zip(name.bytes()) {
+    for (out, &byte) in req.ifr_name.iter_mut().zip(name.to_bytes()) {
         *out = byte as libc::c_char;
     }
     unsafe {
@@ -115,7 +150,9 @@ fn en_kind(fd: RawFd, name: &str) -> Kind {
             return Kind::Wifi;
         }
         req.ifr_ifru.ifru_intval = 0;
-        if libc::ioctl(fd, SIOCGIFDIRECTLINK, &mut req) == 0 && req.ifr_ifru.ifru_intval != 0 {
+        if has_ncm_driver(name)
+            || (libc::ioctl(fd, SIOCGIFDIRECTLINK, &mut req) == 0 && req.ifr_ifru.ifru_intval != 0)
+        {
             return Kind::UsbNcm;
         }
     }
@@ -144,7 +181,8 @@ unsafe fn candidate(ifa: &libc::ifaddrs, fd: RawFd) -> Option<Link> {
     {
         return None;
     }
-    let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_str().ok()?;
+    let bsd_name = unsafe { CStr::from_ptr(ifa.ifa_name) };
+    let name = bsd_name.to_str().ok()?;
     let (local, mask) = match unsafe { (*addr).sa_family as i32 } {
         libc::AF_INET => {
             let offset = mem::offset_of!(libc::sockaddr_in, sin_addr);
@@ -177,7 +215,7 @@ unsafe fn candidate(ifa: &libc::ifaddrs, fd: RawFd) -> Option<Link> {
         "bridge0" => Kind::Thunderbolt,
         _ => {
             name.strip_prefix("en")?.parse::<u32>().ok()?;
-            en_kind(fd, name)
+            en_kind(fd, bsd_name)
         }
     };
     Some(Link {
@@ -263,6 +301,18 @@ mod tests {
             links.map(|link| link.kind),
             [Thunderbolt, UsbNcm, Ethernet, Wifi, Loopback]
         );
+    }
+
+    #[test]
+    fn usb_with_ipv4_keeps_both_addresses_ahead_of_ethernet() {
+        use Kind::*;
+        let mut links = [
+            link("en1", Ethernet, "10.0.0.1"),
+            link("en15", UsbNcm, "169.254.1.1"),
+            link("en15", UsbNcm, "fe80::1%20"),
+        ];
+        prioritize(&mut links);
+        assert_eq!(links.map(|link| link.kind), [UsbNcm, UsbNcm, Ethernet]);
     }
 
     #[test]

@@ -78,8 +78,9 @@ Never type passwords during the test.
 ### Link and safety limits
 
 - The client listens on each matching address. The sender tries Thunderbolt Bridge
-  (`bridge0`), USB-NCM, Ethernet, then Wi-Fi, using only supplied peers. An Ethernet
-  interface with only link-local IPv6 may be classified as USB-NCM. Check the printed
+  (`bridge0`), USB-NCM, Ethernet, then Wi-Fi, using only supplied peers. S1 recognizes
+  the Apple USB-NCM driver even when the interface has IPv4. The fallback can still
+  classify an IPv6-only link-local Ethernet interface as USB-NCM. Check the printed
   interface. A matching client response, not just a route, marks a path reachable.
 - UDP ports are 48720 (sender/probe) and 48721 (client). Restart to change paths.
   S1 does not retransmit input. A sequence gap aborts control rather than risking a
