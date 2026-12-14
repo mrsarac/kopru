@@ -1,6 +1,8 @@
-use crate::bench::{report, Clock, InputCounts, SAMPLES};
+use crate::bench::{Clock, InputCounts, Timings};
 use crate::mac::{self, Handle, Parked, Point, Screen, SecureInput};
-use crate::proto::{Body, Input, Packet, KEY_DOWN, LEFT_DRAG, MOVE, OTHER_DRAG, RIGHT_DRAG};
+use crate::proto::{
+    Body, Input, Packet, INPUTS, KEY_DOWN, LEFT_DRAG, MOVE, OTHER_DRAG, RIGHT_DRAG, SCROLL,
+};
 use crate::transport::{nonce, now, receive, send, SILENCE, TICK};
 use std::io;
 use std::net::UdpSocket;
@@ -14,7 +16,7 @@ const KEY_K: i32 = 40;
 struct Sender {
     socket: UdpSocket,
     screen: Screen,
-    tap: Handle,
+    taps: [Handle; 2],
     secure: SecureInput,
     cursor: Option<Parked>,
     captured: InputCounts,
@@ -27,7 +29,7 @@ struct Sender {
     hello: u64,
     clock: Clock,
     timebase: mac::Timebase,
-    samples: Vec<i128>,
+    timings: Timings,
 }
 
 impl Sender {
@@ -35,7 +37,7 @@ impl Sender {
         let mut sender = Self {
             socket,
             screen,
-            tap: null_mut(),
+            taps: [null_mut(); 2],
             secure: SecureInput::default(),
             cursor: None,
             captured: InputCounts::default(),
@@ -48,7 +50,7 @@ impl Sender {
             hello: ready.token,
             clock: Clock::default(),
             timebase: mac::Timebase::system()?,
-            samples: Vec::with_capacity(SAMPLES),
+            timings: Timings::new(),
         };
         sender.reply(ready, end);
         Ok(sender)
@@ -76,19 +78,18 @@ impl Sender {
             );
             self.captured.report("captured");
             self.sent.report("sent");
-            report("input-to-post estimate", &mut self.samples);
-            self.samples.clear();
+            self.timings.finish();
         }
         self.token = 0;
         self.hello = 0;
         self.clock = Clock::default();
     }
 
-    fn handle(&mut self, input: Input, point: Point, stamp: u64) -> bool {
+    fn handle(&mut self, input: Input, point: Point, stamp: u64, tap: u64) -> bool {
         if let Some(cursor) = &self.cursor {
             // This event belongs to the remote crossing even if it ends it.
             // Never replay it into the foreground app on a failed send.
-            self.captured.record(input.kind);
+            self.captured.record(input);
             if escape(input) {
                 self.release("escape");
             } else if self.last.elapsed() >= SILENCE || self.secure.enabled() {
@@ -97,10 +98,13 @@ impl Sender {
                 && !cursor.pin()
             {
                 self.release("cannot hold cursor");
-            } else if self.transmit(Body::Input(input), stamp).is_err() {
-                self.release("send failed");
             } else {
-                self.sent.record(input.kind);
+                self.timings.sending(self.seq, tap, now());
+                if self.transmit(Body::Input(input), stamp).is_err() {
+                    self.release("send failed");
+                } else {
+                    self.sent.record(input);
+                }
             }
             return true;
         }
@@ -147,7 +151,7 @@ impl Sender {
                 self.clock.calibrate(packet.stamp, time, time, end);
             }
             Body::Back if packet.token == self.token => self.release("peer returned control"),
-            Body::Ack(posted)
+            Body::Ack { posted, received }
                 if self.cursor.is_some()
                     && packet.token == self.token
                     && packet.seq < self.seq
@@ -155,11 +159,10 @@ impl Sender {
             {
                 self.last = Instant::now();
                 self.last_ack = Some(packet.seq);
-                if posted != 0 && packet.stamp != 0 && self.samples.len() < SAMPLES {
+                if posted != 0 && packet.stamp != 0 && received != 0 {
                     let stamp = self.timebase.event_ns(packet.stamp, end);
-                    if let Some(elapsed) = self.clock.elapsed(stamp, posted) {
-                        self.samples.push(elapsed);
-                    }
+                    self.timings
+                        .ack(packet.seq, stamp, received, posted, &self.clock);
                 }
             }
             _ => {}
@@ -214,7 +217,11 @@ unsafe extern "C" fn on_input(_: Handle, kind: u32, event: Handle, data: Handle)
     let sender = &mut *data.cast::<Sender>();
     if kind == 0xffff_fffe || kind == 0xffff_ffff {
         sender.release("event tap disabled");
-        mac::CGEventTapEnable(sender.tap, true);
+        for tap in sender.taps {
+            if !tap.is_null() {
+                mac::CGEventTapEnable(tap, true);
+            }
+        }
     } else if !event.is_null() && (sender.cursor.is_some() || kind == u32::from(MOVE)) {
         if mac::stopping() {
             return if sender.cursor.is_some() {
@@ -223,8 +230,9 @@ unsafe extern "C" fn on_input(_: Handle, kind: u32, event: Handle, data: Handle)
                 event
             };
         }
+        let tap = now();
         let (input, point, stamp) = mac::read(kind as u8, event);
-        if sender.handle(input, point, stamp) {
+        if sender.handle(input, point, stamp, tap) {
             return null_mut();
         }
     }
@@ -271,7 +279,7 @@ unsafe extern "C" fn on_reply(fd: Handle, _: usize, data: Handle) {
 }
 
 struct Sources {
-    tap: Handle,
+    taps: [Handle; 2],
     fd: Handle,
 }
 
@@ -282,8 +290,12 @@ impl Drop for Sources {
                 CFFileDescriptorInvalidate(self.fd);
                 mac::CFRelease(self.fd);
             }
-            CFMachPortInvalidate(self.tap);
-            mac::CFRelease(self.tap);
+            for tap in self.taps {
+                if !tap.is_null() {
+                    CFMachPortInvalidate(tap);
+                    mac::CFRelease(tap);
+                }
+            }
         }
     }
 }
@@ -308,15 +320,34 @@ pub fn run(socket: UdpSocket, ready: Packet, end: u64) -> io::Result<()> {
         describe: null_mut(),
     };
     unsafe {
-        sender.tap = mac::create_tap(on_input, data);
-        if sender.tap.is_null() {
+        // Trackpad scrolling can enter at the session stage after HID.
+        // Disjoint masks prevent routing the same event twice.
+        let all = INPUTS.iter().fold(0u64, |mask, kind| mask | (1 << kind));
+        let scroll = 1u64 << SCROLL;
+        let primary = mac::create_tap(on_input, data, all & !scroll, mac::HID);
+        if primary.is_null() {
+            sender.taps[0] = mac::create_tap(on_input, data, all, mac::SESSION);
+            eprintln!("capture: active session tap for all input");
+        } else {
+            let wheel = mac::create_tap(on_input, data, scroll, mac::SESSION);
+            if wheel.is_null() {
+                CFMachPortInvalidate(primary);
+                mac::CFRelease(primary);
+                return Err(io::Error::other("cannot create session scroll tap"));
+            }
+            sender.taps = [primary, wheel];
+            eprintln!(
+                "capture: active HID tap for pointer and keyboard, active session tap for scroll"
+            );
+        }
+        if sender.taps[0].is_null() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "cannot create active event tap; check Accessibility and Input Monitoring",
             ));
         }
         let sources = Sources {
-            tap: sender.tap,
+            taps: sender.taps,
             fd: CFFileDescriptorCreate(
                 null_mut(),
                 sender.socket.as_raw_fd(),
@@ -328,14 +359,22 @@ pub fn run(socket: UdpSocket, ready: Packet, end: u64) -> io::Result<()> {
         if sources.fd.is_null() {
             return Err(io::Error::other("cannot watch UDP socket"));
         }
-        add_source(CFMachPortCreateRunLoopSource(null_mut(), sender.tap, 0))?;
+        for tap in sender.taps {
+            if !tap.is_null() {
+                add_source(CFMachPortCreateRunLoopSource(null_mut(), tap, 0))?;
+            }
+        }
         add_source(CFFileDescriptorCreateRunLoopSource(
             null_mut(),
             sources.fd,
             0,
         ))?;
         CFFileDescriptorEnableCallBacks(sources.fd, 1);
-        mac::CGEventTapEnable(sender.tap, true);
+        for tap in sender.taps {
+            if !tap.is_null() {
+                mac::CGEventTapEnable(tap, true);
+            }
+        }
         while !mac::stopping() {
             let timeout = sender.deadline();
             let status = CFRunLoopRunInMode(kCFRunLoopDefaultMode, timeout.as_secs_f64(), 1);
@@ -351,7 +390,7 @@ pub fn run(socket: UdpSocket, ready: Packet, end: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{FLAGS, KEY_UP, LEFT_DOWN, LEFT_UP, SCROLL};
+    use crate::proto::{Scroll, FLAGS, KEY_UP, LEFT_DOWN, LEFT_UP};
 
     fn ready() -> Packet {
         Packet {
@@ -466,7 +505,32 @@ mod tests {
             assert!(dispatch(&mut sender, input));
             assert_eq!(mac::cursor_position(), Some(parked));
             assert_eq!(receive(&peer)?.unwrap().0.body, Body::Input(input));
-            expected.record(kind);
+            expected.record(input);
+        }
+        for scroll in [
+            Scroll {
+                phase: 4,
+                ..Scroll::default()
+            },
+            Scroll {
+                momentum: 2,
+                ..Scroll::default()
+            },
+            Scroll {
+                wheel: true,
+                ..Scroll::default()
+            },
+        ] {
+            let input = Input {
+                kind: SCROLL,
+                first: if scroll.phase == 4 { 0 } else { -1 },
+                second: 0,
+                flags: 0,
+            }
+            .with_scroll(scroll);
+            assert!(dispatch(&mut sender, input));
+            assert_eq!(receive(&peer)?.unwrap().0.body, Body::Input(input));
+            expected.record(input);
         }
         assert_eq!(sender.captured, expected);
         assert_eq!(sender.sent, expected);

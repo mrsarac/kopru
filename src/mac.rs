@@ -22,16 +22,21 @@ pub struct Screen {
     height: f64,
 }
 
-const SESSION: u32 = 1;
+pub const SESSION: u32 = 1;
 const CLICK_COUNT: u32 = 1;
 const BUTTON: u32 = 3;
 const DELTA_X: u32 = 4;
 const DELTA_Y: u32 = 5;
 const REPEAT: u32 = 8;
 const KEYCODE: u32 = 9;
+const LINE_VERTICAL: u32 = 11;
+const LINE_HORIZONTAL: u32 = 12;
+const CONTINUOUS: u32 = 88;
 const PIXEL_VERTICAL: u32 = 96;
 const PIXEL_HORIZONTAL: u32 = 97;
-const HID: u32 = 0;
+const SCROLL_PHASE: u32 = 99;
+const MOMENTUM_PHASE: u32 = 123;
+pub const HID: u32 = 0;
 
 #[repr(C)]
 pub struct Timebase {
@@ -307,39 +312,50 @@ impl Drop for Parked {
     }
 }
 
-pub unsafe fn create_tap(callback: Callback, data: Handle) -> Handle {
-    let mask = INPUTS.iter().fold(0u64, |mask, kind| mask | (1 << kind));
-    // Prefer the first active filter before session processing. Some macOS
-    // versions only allow a session tap for an unprivileged process.
-    for (location, name) in [(HID, "HID"), (SESSION, "session")] {
-        let tap = CGEventTapCreate(location, 0, 0, mask, callback, data);
-        if !tap.is_null() {
-            eprintln!("capture: active {name} head tap requested_mask={mask:#x}");
-            return tap;
-        }
-    }
-    null_mut()
+pub unsafe fn create_tap(callback: Callback, data: Handle, mask: u64, location: u32) -> Handle {
+    CGEventTapCreate(location, 0, 0, mask, callback, data)
 }
 
 pub unsafe fn read(kind: u8, event: Handle) -> (Input, Point, u64) {
     let field = |key| CGEventGetIntegerValueField(event, key) as i32;
-    let (first, second) = match kind {
-        MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG => (field(DELTA_X), field(DELTA_Y)),
-        SCROLL => (field(PIXEL_VERTICAL), field(PIXEL_HORIZONTAL)),
-        KEY_DOWN | KEY_UP => (field(KEYCODE), field(REPEAT)),
-        FLAGS => (field(KEYCODE), 0),
-        _ => (field(BUTTON), field(CLICK_COUNT)),
-    };
-    (
+    let flags = CGEventGetFlags(event);
+    let input = if kind == SCROLL {
+        // Preserve zero-delta begin/end events. A momentum tail is part of
+        // the original gesture even after the fingers have lifted.
+        let phase = field(SCROLL_PHASE) as u8 & 0x8f;
+        let momentum = field(MOMENTUM_PHASE) as u8 & 3;
+        let wheel = field(CONTINUOUS) == 0 && phase == 0 && momentum == 0;
+        let (first, second) = if wheel {
+            (field(LINE_VERTICAL), field(LINE_HORIZONTAL))
+        } else {
+            (field(PIXEL_VERTICAL), field(PIXEL_HORIZONTAL))
+        };
         Input {
             kind,
             first,
             second,
-            flags: CGEventGetFlags(event),
-        },
-        CGEventGetLocation(event),
-        CGEventGetTimestamp(event),
-    )
+            flags,
+        }
+        .with_scroll(Scroll {
+            phase,
+            momentum,
+            wheel,
+        })
+    } else {
+        let (first, second) = match kind {
+            MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG => (field(DELTA_X), field(DELTA_Y)),
+            KEY_DOWN | KEY_UP => (field(KEYCODE), field(REPEAT)),
+            FLAGS => (field(KEYCODE), 0),
+            _ => (field(BUTTON), field(CLICK_COUNT)),
+        };
+        Input {
+            kind,
+            first,
+            second,
+            flags,
+        }
+    };
+    (input, CGEventGetLocation(event), CGEventGetTimestamp(event))
 }
 
 pub fn pressed(input: Input) -> bool {
@@ -365,7 +381,8 @@ pub fn create_event(input: Input, point: Point, other_button: u32) -> io::Result
                 CGEventCreateKeyboardEvent(null_mut(), input.first as u16, pressed(input))
             }
             SCROLL => {
-                CGEventCreateScrollWheelEvent2(null_mut(), 0, 2, input.first, input.second, 0)
+                let units = u32::from(input.scroll().wheel);
+                CGEventCreateScrollWheelEvent2(null_mut(), units, 2, input.first, input.second, 0)
             }
             kind => {
                 let button = match kind {
@@ -383,14 +400,19 @@ pub fn create_event(input: Input, point: Point, other_button: u32) -> io::Result
         match input.kind {
             KEY_DOWN | KEY_UP => CGEventSetIntegerValueField(event, REPEAT, input.second.into()),
             FLAGS => CGEventSetType(event, FLAGS.into()),
-            SCROLL => CGEventSetLocation(event, point),
+            SCROLL => {
+                let scroll = input.scroll();
+                CGEventSetLocation(event, point);
+                CGEventSetIntegerValueField(event, SCROLL_PHASE, scroll.phase.into());
+                CGEventSetIntegerValueField(event, MOMENTUM_PHASE, scroll.momentum.into());
+            }
             MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG => {
                 CGEventSetIntegerValueField(event, DELTA_X, input.first.into());
                 CGEventSetIntegerValueField(event, DELTA_Y, input.second.into());
             }
             _ => CGEventSetIntegerValueField(event, CLICK_COUNT, input.second.into()),
         }
-        CGEventSetFlags(event, input.flags);
+        CGEventSetFlags(event, input.event_flags());
         Ok(event)
     }
 }
@@ -407,6 +429,61 @@ pub fn post(input: Input, point: Point, other_button: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_survives_capture_transport_and_reconstruction() {
+        // Exercise Core Graphics in memory, without installing a tap or posting.
+        let flags = 1 << 17; // Shift
+        for (vertical, horizontal, phase, momentum, wheel) in [
+            (0, 0, 128, 0, false),
+            (-12, 7, 1, 0, false),
+            (1, -3, 2, 0, false),
+            (0, 0, 4, 0, false),
+            (-4, 6, 0, 1, false),
+            (3, -1, 0, 2, false),
+            (0, 0, 0, 3, false),
+            (-1, 2, 0, 0, true),
+        ] {
+            let scroll = Scroll {
+                phase,
+                momentum,
+                wheel,
+            };
+            let input = Input {
+                kind: SCROLL,
+                first: vertical,
+                second: horizontal,
+                flags,
+            }
+            .with_scroll(scroll);
+            let event = create_event(input, Point::default(), 0).unwrap();
+            let captured = unsafe {
+                let result = read(SCROLL, event).0;
+                CFRelease(event);
+                result
+            };
+            assert_eq!(captured, input);
+            let packet = Packet {
+                token: 1,
+                seq: 1,
+                stamp: 1,
+                body: Body::Input(captured),
+            };
+            let Body::Input(decoded) = Packet::decode(&packet.encode()).unwrap().body else {
+                panic!("expected scroll input");
+            };
+            assert_eq!(decoded, input);
+            let event = create_event(decoded, Point::default(), 0).unwrap();
+            unsafe {
+                let field = |key| CGEventGetIntegerValueField(event, key);
+                assert_eq!(field(CONTINUOUS), i64::from(!wheel));
+                assert_eq!(field(SCROLL_PHASE), i64::from(phase));
+                assert_eq!(field(MOMENTUM_PHASE), i64::from(momentum));
+                assert_eq!(CGEventGetFlags(event), flags);
+                CFRelease(event);
+            }
+        }
+    }
 
     #[test]
     fn event_time_preserves_nanoseconds_and_converts_hid_ticks() {

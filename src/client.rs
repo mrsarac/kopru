@@ -33,7 +33,7 @@ impl Control {
         }
     }
 
-    fn inject(&mut self, input: Input, screen: Screen) -> io::Result<Body> {
+    fn inject(&mut self, input: Input, screen: Screen, received: u64) -> io::Result<Body> {
         if matches!(input.kind, MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG)
             && screen.motion(&mut self.point, input)
         {
@@ -42,7 +42,7 @@ impl Control {
         }
         mac::post(input, self.point, self.other_button)?;
         let posted = now();
-        self.posted.record(input.kind);
+        self.posted.record(input);
         match input.kind {
             KEY_DOWN | KEY_UP | FLAGS => self.held_keys[input.first as usize] = mac::pressed(input),
             LEFT_DOWN | LEFT_UP | RIGHT_DOWN | RIGHT_UP | OTHER_DOWN | OTHER_UP => {
@@ -53,7 +53,7 @@ impl Control {
             }
             _ => {}
         }
-        Ok(Body::Ack(posted))
+        Ok(Body::Ack { posted, received })
     }
 
     fn accepts(&self, index: usize, packet: Packet) -> bool {
@@ -121,7 +121,13 @@ impl Receiver {
         }
     }
 
-    fn handle(&mut self, index: usize, packet: Packet, screen: Screen) -> io::Result<Body> {
+    fn handle(
+        &mut self,
+        index: usize,
+        packet: Packet,
+        screen: Screen,
+        received: u64,
+    ) -> io::Result<Body> {
         if packet.body == Body::Hello && self.active.is_none() {
             let cookie = match self.offer {
                 Some((path, cookie, offered)) if path == index && offered.elapsed() < SILENCE => {
@@ -156,7 +162,10 @@ impl Receiver {
                 )?;
                 self.active = Some(Control::new(index, packet.token, point));
                 eprintln!("entry: posted");
-                return Ok(Body::Ack(0));
+                return Ok(Body::Ack {
+                    posted: 0,
+                    received,
+                });
             }
             return Ok(Body::Back);
         }
@@ -169,8 +178,11 @@ impl Receiver {
         control.seq = packet.seq;
         control.last = Instant::now();
         match packet.body {
-            Body::Input(input) => control.inject(input, screen),
-            Body::Beat => Ok(Body::Ack(0)),
+            Body::Input(input) => control.inject(input, screen, received),
+            Body::Beat => Ok(Body::Ack {
+                posted: 0,
+                received,
+            }),
             _ => Ok(Body::Back),
         }
     }
@@ -227,7 +239,7 @@ pub fn run(sockets: Vec<UdpSocket>, bench_only: bool) -> io::Result<()> {
                     sent: now(),
                 }
             } else if let Some(display) = screen.filter(|_| !blocked) {
-                let response = receiver.handle(index, packet, display)?;
+                let response = receiver.handle(index, packet, display, received)?;
                 if response == Body::Back
                     && receiver.active.as_ref().is_some_and(|control| {
                         control.index == index && control.token == packet.token
@@ -274,7 +286,7 @@ mod tests {
             ..packet
         };
         assert_eq!(
-            receiver.handle(0, unsolicited, display).unwrap(),
+            receiver.handle(0, unsolicited, display, 0).unwrap(),
             Body::Back
         );
         for offer in [
@@ -284,7 +296,7 @@ mod tests {
             Some((0, 77, Instant::now() - SILENCE)),
         ] {
             receiver.offer = offer;
-            assert_eq!(receiver.handle(0, packet, display).unwrap(), Body::Back);
+            assert_eq!(receiver.handle(0, packet, display, 0).unwrap(), Body::Back);
             assert!(receiver.active.is_none());
         }
     }

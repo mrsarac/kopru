@@ -1,4 +1,6 @@
 pub const SIZE: usize = 40;
+// Version 2 preserves scroll phases and includes receive time in input ACKs.
+const HEADER: &[u8; 3] = b"KP\x02";
 pub const SECURITY: &str =
     "S1: plaintext UDP, explicit peers only. Encryption and pairing arrive in S3.";
 
@@ -30,7 +32,42 @@ pub struct Input {
     pub flags: u64,
 }
 
+// Scroll frames keep Core Graphics modifiers in the low 32 bits. The upper
+// word carries phase, momentum phase and line units. Zero means plain pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scroll {
+    pub phase: u8,
+    pub momentum: u8,
+    pub wheel: bool,
+}
+
 impl Input {
+    pub fn event_flags(self) -> u64 {
+        if self.kind == SCROLL {
+            self.flags & u64::from(u32::MAX)
+        } else {
+            self.flags
+        }
+    }
+
+    pub fn with_scroll(mut self, scroll: Scroll) -> Self {
+        debug_assert_eq!(self.kind, SCROLL);
+        self.flags = self.event_flags()
+            | (u64::from(scroll.phase) << 32)
+            | (u64::from(scroll.momentum) << 40)
+            | (u64::from(scroll.wheel) << 48);
+        self
+    }
+
+    pub fn scroll(self) -> Scroll {
+        debug_assert_eq!(self.kind, SCROLL);
+        Scroll {
+            phase: (self.flags >> 32) as u8,
+            momentum: (self.flags >> 40) as u8,
+            wheel: self.flags & (1 << 48) != 0,
+        }
+    }
+
     fn valid(self) -> bool {
         match self.kind {
             KEY_DOWN | KEY_UP => (0..128).contains(&self.first) && (0..=1).contains(&self.second),
@@ -38,7 +75,11 @@ impl Input {
             LEFT_DOWN | LEFT_UP => self.first == 0 && self.second >= 0,
             RIGHT_DOWN | RIGHT_UP => self.first == 1 && self.second >= 0,
             OTHER_DOWN | OTHER_UP => (2..32).contains(&self.first) && self.second >= 0,
-            MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG | SCROLL => true,
+            SCROLL => {
+                let scroll = self.scroll();
+                self.flags >> 49 == 0 && scroll.phase & !0x8f == 0 && scroll.momentum <= 3
+            }
+            MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG => true,
             _ => false,
         }
     }
@@ -53,7 +94,7 @@ pub enum Body {
     Enter(u16),
     Beat,
     Leave,
-    Ack(u64),
+    Ack { posted: u64, received: u64 },
     Back,
     Input(Input),
 }
@@ -69,7 +110,7 @@ pub struct Packet {
 impl Packet {
     pub fn encode(self) -> [u8; SIZE] {
         let mut bytes = [0; SIZE];
-        bytes[..3].copy_from_slice(b"KP\x01");
+        bytes[..3].copy_from_slice(HEADER);
         bytes[4..8].copy_from_slice(&self.seq.to_be_bytes());
         bytes[8..16].copy_from_slice(&self.token.to_be_bytes());
         bytes[16..24].copy_from_slice(&self.stamp.to_be_bytes());
@@ -81,7 +122,7 @@ impl Packet {
             Body::Enter(row) => (36, u64::from(row), 0),
             Body::Beat => (37, 0, 0),
             Body::Leave => (38, 0, 0),
-            Body::Ack(posted) => (39, posted, 0),
+            Body::Ack { posted, received } => (39, posted, received),
             Body::Back => (40, 0, 0),
             Body::Input(input) => {
                 let values = (input.first as u64) << 32 | u64::from(input.second as u32);
@@ -95,7 +136,7 @@ impl Packet {
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != SIZE || &bytes[..3] != b"KP\x01" {
+        if bytes.len() != SIZE || &bytes[..3] != HEADER {
             return None;
         }
         let seq = u32::from_be_bytes(bytes[4..8].try_into().ok()?);
@@ -114,7 +155,9 @@ impl Packet {
             (36, row, 0) => Body::Enter(row.try_into().ok()?),
             (37, 0, 0) => Body::Beat,
             (38, 0, 0) => Body::Leave,
-            (39, posted, 0) => Body::Ack(posted),
+            (39, posted, received) if posted == 0 || posted >= received => {
+                Body::Ack { posted, received }
+            }
             (40, 0, 0) => Body::Back,
             (kind, values, flags) => {
                 let input = Input {
@@ -168,7 +211,14 @@ mod tests {
             Body::Beat,
             Body::Leave,
             Body::Back,
-            Body::Ack(300),
+            Body::Ack {
+                posted: 300,
+                received: 200,
+            },
+            Body::Ack {
+                posted: 0,
+                received: 0,
+            },
             Body::Input(Input {
                 kind: MOVE,
                 first: -42,
@@ -223,6 +273,15 @@ mod tests {
                 first: 128,
                 second: 0,
                 flags: 0,
+            };
+            assert_eq!(Packet::decode(&packet(Body::Input(input)).encode()), None);
+        }
+        for flags in [1 << 49, 4 << 40, 16 << 32] {
+            let input = Input {
+                kind: SCROLL,
+                first: 1,
+                second: -1,
+                flags,
             };
             assert_eq!(Packet::decode(&packet(Body::Input(input)).encode()), None);
         }

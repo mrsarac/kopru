@@ -8,23 +8,96 @@ pub const SAMPLES: usize = 10_000;
 // Keep the same per-crossing totals at the tap, socket and post boundaries.
 // No event contents, key codes, or coordinates.
 #[derive(Default, Debug, PartialEq)]
-pub struct InputCounts([u64; OTHER_DRAG as usize + 1]);
+pub struct InputCounts {
+    events: [u64; OTHER_DRAG as usize + 1],
+    wheel: u64,
+    momentum: u64,
+}
 
 impl InputCounts {
-    pub fn record(&mut self, kind: u8) {
-        self.0[kind as usize] += 1;
+    pub fn record(&mut self, input: Input) {
+        self.events[input.kind as usize] += 1;
+        if input.kind == SCROLL {
+            let scroll = input.scroll();
+            self.wheel += u64::from(scroll.wheel);
+            self.momentum += u64::from(scroll.momentum != 0);
+        }
     }
 
     pub fn report(&self, label: &str) {
-        let count = |kind: u8| self.0[kind as usize];
+        let count = |kind: u8| self.events[kind as usize];
         eprintln!(
-            "{label}: move={} key_down={} key_up={} modifiers={} button_down={} button_up={} drag={} scroll={}",
+            "{label}: move={} key_down={} key_up={} modifiers={} button_down={} button_up={} drag={} scroll={} pixel={} momentum={} wheel={}",
             count(MOVE), count(KEY_DOWN), count(KEY_UP), count(FLAGS),
             count(LEFT_DOWN) + count(RIGHT_DOWN) + count(OTHER_DOWN),
             count(LEFT_UP) + count(RIGHT_UP) + count(OTHER_UP),
             count(LEFT_DRAG) + count(RIGHT_DRAG) + count(OTHER_DRAG),
-            count(SCROLL)
+            count(SCROLL), count(SCROLL) - self.wheel, self.momentum, self.wheel
         );
+    }
+}
+
+// Record both ends of each stage for the same acknowledged event. The ring
+// keeps only outstanding sender timings, never event payloads.
+pub struct Timings {
+    pending: Vec<(u32, u64, u64)>,
+    stages: [Vec<i128>; 5],
+    slowest: [usize; 4],
+}
+
+impl Timings {
+    pub fn new() -> Self {
+        Self {
+            pending: vec![(0, 0, 0); 1024],
+            stages: std::array::from_fn(|_| Vec::with_capacity(SAMPLES)),
+            slowest: [0; 4],
+        }
+    }
+
+    pub fn sending(&mut self, seq: u32, tap: u64, send: u64) {
+        let slot = seq as usize % self.pending.len();
+        self.pending[slot] = (seq, tap, send);
+    }
+
+    pub fn ack(&mut self, seq: u32, event: u64, received: u64, posted: u64, clock: &Clock) {
+        let (id, tap, send) = self.pending[seq as usize % self.pending.len()];
+        if id != seq || tap == 0 || self.stages[0].len() >= SAMPLES {
+            return;
+        }
+        let Some(total) = clock.elapsed(event, posted) else {
+            return;
+        };
+        let before = i128::from(tap) - i128::from(event);
+        let callback = i128::from(send) - i128::from(tap);
+        let client = i128::from(posted) - i128::from(received);
+        let path = total - before - callback - client;
+        let values = [before, callback, path, client, total];
+        if total > 5_000_000 {
+            let largest = (0..4).max_by_key(|&i| values[i]).unwrap();
+            self.slowest[largest] += 1;
+        }
+        for (samples, ns) in self.stages.iter_mut().zip(values) {
+            samples.push(ns);
+        }
+    }
+
+    pub fn finish(&mut self) {
+        let labels = [
+            "event-to-tap",
+            "tap-to-send",
+            "send-to-receive estimate",
+            "receive-to-post",
+            "input-to-post estimate",
+        ];
+        eprintln!(
+            "largest stage for inputs over 5 ms: before_tap={} callback={} path={} client={}",
+            self.slowest[0], self.slowest[1], self.slowest[2], self.slowest[3]
+        );
+        for (label, values) in labels.into_iter().zip(&mut self.stages) {
+            report(label, values);
+            values.clear();
+        }
+        self.slowest = [0; 4];
     }
 }
 
@@ -118,6 +191,19 @@ pub fn run(socket: &UdpSocket) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_times_match_one_event_and_ignore_overwritten_slots() {
+        let mut clock = Clock::default();
+        clock.calibrate(100, 160, 160, 120);
+        let mut t = Timings::new();
+        t.sending(2, 1, 2);
+        t.sending(1026, 6_000_000, 6_000_010);
+        t.ack(2, 10, 100, 300, &clock);
+        t.ack(1026, 10, 6_000_090, 6_000_120, &clock);
+        assert_eq!(t.stages.map(|v| v[0]), [5_999_990, 10, 30, 30, 6_000_060]);
+        assert_eq!(t.slowest, [1, 0, 0, 0]);
+    }
 
     #[test]
     fn best_path_excludes_responder_work() {
