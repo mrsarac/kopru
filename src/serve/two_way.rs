@@ -181,6 +181,7 @@ fn both_directions_preserve_wheel_drag_keys_and_hysteresis() {
         read_one(&mut b, 0);
         assert_eq!(read_one(&mut a, 0), Body::Back);
         assert!(a.cursor.is_none() && !b.receiver.active());
+        assert!(a.next_tick <= Instant::now() && b.next_tick <= Instant::now());
         // Emulate refreshed offers. Outward movement and synthetic warps
         // alone cannot re-arm either Mac.
         for ep in [&mut a, &mut b] {
@@ -193,6 +194,38 @@ fn both_directions_preserve_wheel_drag_keys_and_hysteresis() {
             assert!(ep.armed);
         }
     }
+}
+
+#[test]
+fn same_edge_and_conflicting_wireless_offers_cannot_arm_a_crossing() {
+    let (mut a, mut b) = pair(Edge::Left, 1);
+    b.edge = Edge::Left;
+    b.deadline();
+    assert_eq!(read_one(&mut a, 0), Body::Hello);
+    assert!(receive(&b.paths[0]).unwrap().is_none());
+
+    let (mut a, _b) = pair(Edge::Left, 2);
+    a.deadline();
+    let mut reply = Packet {
+        token: a.hello,
+        seq: a.edge.hello_seq(),
+        stamp: now(),
+        body: Body::Ready {
+            cookie: 1,
+            width: 200,
+            height: 100,
+        },
+    };
+    a.dispatch(0, reply, now()).unwrap();
+    a.dispatch(0, reply, now()).unwrap();
+    assert_eq!(a.token, 0);
+    reply.body = Body::Ready {
+        cookie: 2,
+        width: 200,
+        height: 100,
+    };
+    assert!(a.dispatch(1, reply, now()).is_err());
+    assert_eq!(a.token, 0);
 }
 
 #[test]

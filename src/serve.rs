@@ -125,6 +125,7 @@ impl Endpoint {
             drop(cursor);
             if self.symmetric {
                 self.armed = false;
+                self.next_tick = Instant::now();
             }
             let _ = self.transmit(Body::Leave, 0);
             eprintln!(
@@ -147,6 +148,7 @@ impl Endpoint {
         if self.receiver.active() {
             eprintln!("local: {reason} (stopped receiving)");
             self.armed = false;
+            self.next_tick = Instant::now();
         }
         self.receiver.cancel(&self.paths, self.paths.len() == 2);
     }
@@ -380,7 +382,13 @@ impl Endpoint {
         }
         // In run mode only one logical peer can own the session. Both
         // connected paths use the same receiver and deduplication state.
+        let receiving = self.receiver.active();
         if let Some(body) = self.receiver.handle(0, packet, self.screen, end)? {
+            if receiving && !self.receiver.active() {
+                // Refresh the offer immediately for a change of direction.
+                // Re-entry still requires genuine inward pointer movement.
+                self.next_tick = Instant::now();
+            }
             client::reply(&self.paths, index, dual, Packet { body, ..packet })?;
         }
         Ok(())

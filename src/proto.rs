@@ -2,7 +2,7 @@ pub const SIZE: usize = 48;
 // Version 3 sends an absolute destination and an ordering guard on every input and beat.
 const HEADER: &[u8; 3] = b"KP\x03";
 pub const SECURITY: &str =
-    "S1: plaintext UDP, explicit peers only. Encryption and pairing arrive in S3.";
+    "Plaintext UDP, explicit peers only. Encryption and pairing arrive in S3.";
 
 pub const LEFT_DOWN: u8 = 1;
 pub const LEFT_UP: u8 = 2;
