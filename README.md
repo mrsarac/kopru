@@ -2,6 +2,8 @@
 
 Low-latency, zero-GUI keyboard and mouse sharing between Macs.
 
+[Current project status and known issues](https://github.com/mrsarac/kopru/issues/3)
+
 > **S2a pre-alpha, macOS only.** Either Mac can control its neighbor.
 > Build the same revision on both Macs. No installer, background service,
 > cryptographic pairing or automatic failover yet.
@@ -54,19 +56,42 @@ uses its own keyboard, mouse or trackpad. Only the main display participates.
    ./target/release/kopru run --edge left --peer "$PEER" --peer "$PEER_AWDL"
    ```
 
-5. With the mini's own mouse, cross right. In a disposable M3 text
+5. With the mini's own mouse, push through the middle of the right edge. In a disposable M3 text
    buffer, type a few letters, press Command+A, scroll the wheel and drag.
    Return through the M3's left edge. With the M3's own pointer, move
    inward first, cross left, repeat with two-finger scrolling and return right.
+
+### Crossing an edge
+
+The same rules apply to entering and returning in `kopru run`. Drag a
+window to the edge and hold the button. The window should stay on that Mac.
+Release every mouse button, then push outward again. The top and bottom
+10% of the shared edge always stay local.
+
+The first contact stops at the edge. Keep pushing to meet either threshold.
+
+| Option | Default | What counts |
+|---|---:|---|
+| `--edge-push PX` | 60 | Raw horizontal mouse deltas accumulated outward over the last 400 ms |
+| `--edge-dwell MS` | 250 | Continued outward movement with at most 100 ms between events |
+
+Both options take positive integers. Apply the same values on both Macs
+for matching resistance. Leaving the edge or pressing a button clears the
+push. Waiting without movement never triggers a crossing. After returning,
+wait 300 ms and move inward at least eight points before crossing again.
+
+Each receiver logs `crossings:` on normal edge returns. A visit with only
+pointer moves counts as likely accidental if it had fewer than 10 posted
+moves or lasted under 500 ms. Other visits count as likely intended. These
+are estimates of intent. The separate short and quick totals can overlap.
+Escape, connection loss and rejected entries do not count as edge returns.
 
 ### Control and recovery
 
 - One crossing owns input. The sender waits for an entry acknowledgment
   before forwarding keys or clicks. A simultaneous request from the mini
   wins a tie. A granted session keeps control until it ends.
-- The tap passes kopru's tagged events to local apps without forwarding
-  them. After return, move the physical pointer inward at least eight points
-  from the shared edge before crossing again.
+- The tap passes kopru's tagged events to local apps without forwarding them.
 - **Control+Option+Command+K** on either keyboard ends a crossing.
   Two seconds without a peer response or remote heartbeat ends control.
   The receiver releases held keys and buttons. Secure Input also ends sharing.
@@ -97,9 +122,11 @@ KOPRU_TEST_PEERS="$PEER,$PEER_AWDL" cargo test --release --locked --offline \
 
 On 15 December, the M3 and mini each reconstructed all 13 test events
 and returned across the correct edge. Each sequence included one signed
-line-wheel event and two pixel events, one with momentum. The final outward
-move triggers return and does not count as a posted move.
-Physical Bluetooth input and visible app behavior still need the live test.
+line-wheel event and two pixel events, one with momentum. The return test
+now sends a separate edge contact and outward push after that sequence.
+The owner confirmed typing in both directions. The M3 recorded 161 physical
+wheel events from the mini. The mini also received trackpad and momentum
+scrolling. Live validation of the new edge thresholds is pending.
 
 ## Legacy one-way mode
 

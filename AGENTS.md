@@ -27,6 +27,12 @@ Thunderbolt Bridge > USB-NCM (IPv6 link-local) > Ethernet > Wi-Fi LAN (> optiona
    (stable Developer ID signature, notarized).
 9. Text clipboard syncs between paired Macs.
 10. README, install guide, troubleshooting, changelog, Hermes skill.
+11. Status issue #3 updated. At the end of every turn, update the owner's primary Turkish
+    dashboard at `~/RICK/teslim/kopru-durum.html` with the detailed results and experiment tables.
+    Update the pinned [English public summary](https://github.com/mrsarac/kopru/issues/3)
+    with `gh issue edit 3 --body-file <file>` in the same step. Use one timestamp for both.
+    Keep the issue's Last update, Now, Features, Pull requests, Waiting on the owner and
+    Known issues sections. Include only verified facts and omit private IPs and personal data.
 
 Out of scope for v1: Windows, Linux, screen/video sharing, iPad, file transfer.
 
