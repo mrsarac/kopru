@@ -5,6 +5,8 @@ mod mac;
 mod proto;
 mod serve;
 mod transport;
+mod wifi;
+mod wireless_bench;
 
 use links::{Kind, Link};
 use proto::Body;
@@ -14,8 +16,12 @@ use transport::{nonce, open, request};
 
 const USAGE: &str = "kopru links [--peer IP]...
 kopru bench --peer IP [--peer IP]...
-kopru serve --peer IP [--peer IP]... [--check]
-kopru client --peer IP [--peer IP]... [--bench-only | --check]
+kopru bench --wifi [--listen] --peer IP --timeline NEW.csv [--samples N] [--interval-ms 4]
+  [--service none|vo|rv] [--dscp 0|46|48] [--copies 1|2|3] [--spacing-ms 0|1|2]
+  [--warm-hz 0|100..200] [--qos interactive|default] [--multipath --peer IP%awdl0]
+kopru serve --peer IP [--peer IP]... [--check] [wireless options]
+kopru client --peer IP [--peer IP]... [--bench-only | --check] [wireless options]
+Supply both Wi-Fi and AWDL addresses of one Mac for dual delivery.
 Use the local interface suffix for scoped IPv6, e.g. fe80::2%en13.";
 
 fn invalid() -> io::Error {
@@ -77,6 +83,11 @@ fn run() -> io::Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    let mut wireless = false;
+    let mut bench_cfg = wireless_bench::Config::default();
+    let mut overrides = Vec::new();
+    let mut require_both = false;
+    let mut needs_wifi = false;
     let mut peers = Vec::new();
     let mut bench_only = false;
     let mut check = false;
@@ -88,9 +99,43 @@ fn run() -> io::Result<()> {
                     peers.push(peer);
                 }
             }
+            "--wifi" if command == "bench" => wireless = true,
+            "--listen" if command == "bench" => {
+                bench_cfg.listen = true;
+                needs_wifi = true;
+            }
+            "--samples" | "--interval-ms" | "--timeline" if command == "bench" => {
+                needs_wifi = true;
+                let value = args.next().ok_or_else(invalid)?;
+                match arg.as_str() {
+                    "--samples" => {
+                        bench_cfg.samples = value
+                            .parse()
+                            .ok()
+                            .filter(|v| (1..=1_000_000).contains(v))
+                            .ok_or_else(invalid)?
+                    }
+                    "--interval-ms" => {
+                        bench_cfg.interval_ms = value
+                            .parse()
+                            .ok()
+                            .filter(|v| (1..=1000).contains(v))
+                            .ok_or_else(invalid)?
+                    }
+                    _ => bench_cfg.timeline = value,
+                }
+            }
             "--bench-only" if command == "client" && !check => bench_only = true,
             "--check" if matches!(command.as_str(), "serve" | "client") && !bench_only => {
                 check = true
+            }
+            _ if matches!(command.as_str(), "bench" | "serve" | "client") => {
+                needs_wifi |= command == "bench";
+                if arg == "--multipath" {
+                    require_both = true;
+                } else {
+                    overrides.push((arg, args.next().ok_or_else(invalid)?));
+                }
             }
             _ => return Err(invalid()),
         }
@@ -102,6 +147,23 @@ fn run() -> io::Result<()> {
     if peers.is_empty() || !matches!(command.as_str(), "serve" | "client" | "bench") {
         return Err(invalid());
     }
+    let links = links::list()?;
+    let paths = peers
+        .iter()
+        .filter_map(|&peer| links.iter().find(|link| link.matches(peer)).map(|l| l.kind))
+        .collect::<Vec<_>>();
+    let mut options =
+        if paths.len() == peers.len() && (wireless || (command != "bench" && !bench_only)) {
+            wifi::Options::preferred(&paths)
+        } else {
+            wifi::Options::default()
+        };
+    if (needs_wifi && !wireless) || (require_both && !options.multipath) {
+        return Err(invalid());
+    }
+    for (arg, value) in overrides {
+        options.parse(&arg, &value)?;
+    }
     if command != "bench" && !bench_only {
         if peers.iter().any(|peer| peer.ip().is_loopback()) {
             return Err(io::Error::other("loopback is for benchmarks only"));
@@ -111,11 +173,23 @@ fn run() -> io::Result<()> {
             return Ok(());
         }
     }
-    mac::interactive()?;
+    if options.interactive {
+        mac::interactive()?;
+    } else {
+        mac::signals()?;
+    }
+    if wireless {
+        return wireless_bench::run(&links, &peers, options, bench_cfg);
+    }
     eprintln!("{}", proto::SECURITY);
     let mut sockets = Vec::new();
-    for link in links::list()? {
+    let mut kinds = Vec::new();
+    for link in links {
         for &peer in peers.iter().filter(|peer| link.matches(**peer)) {
+            let wifi = matches!(link.kind, Kind::Wifi | Kind::Awdl);
+            if options.multipath && !wifi {
+                continue;
+            }
             let path = describe(&link, peer);
             let socket = match open(&link, peer, command == "client") {
                 Ok(socket) => socket,
@@ -124,8 +198,13 @@ fn run() -> io::Result<()> {
                     continue;
                 }
             };
-            if command == "client" {
-                eprintln!("listening: {path} (bench-only={bench_only})");
+            if wifi && command != "bench" {
+                options.configure(&socket)?;
+                eprintln!("wireless: {options:?}");
+            }
+            if command == "client" || options.multipath {
+                eprintln!("bound: {path} (bench-only={bench_only})");
+                kinds.push(link.kind);
                 sockets.push(socket);
                 continue;
             }
@@ -140,7 +219,16 @@ fn run() -> io::Result<()> {
                     return if command == "bench" {
                         bench::run(&socket)
                     } else {
-                        serve::run(socket, reply, end)
+                        serve::run(
+                            vec![socket],
+                            reply,
+                            end,
+                            if wifi {
+                                options
+                            } else {
+                                wifi::Options::default()
+                            },
+                        )
                     };
                 }
                 Err(error) => eprintln!("{path}: {error}"),
@@ -152,7 +240,26 @@ fn run() -> io::Result<()> {
             "no usable path to explicit peer; check kopru links and client",
         ));
     }
-    client::run(sockets, bench_only)
+    if options.multipath {
+        if kinds != [Kind::Wifi, Kind::Awdl] {
+            return Err(io::Error::other(
+                "multipath requires one infra and one AWDL peer",
+            ));
+        }
+        if command == "serve" {
+            // Before sharing any input, check that both addresses reached
+            // the same live receiver. This is not cryptographic pairing.
+            let (primary, _) = request(&sockets[0], nonce(), 0, Body::Hello)?;
+            let (reply, end) = request(&sockets[1], nonce(), 0, Body::Hello)?;
+            if primary.body != reply.body {
+                return Err(io::Error::other(
+                    "wireless peers did not offer the same session",
+                ));
+            }
+            return serve::run(sockets, reply, end, options);
+        }
+    }
+    client::run(sockets, bench_only, options.multipath)
 }
 
 fn main() -> std::process::ExitCode {

@@ -2,24 +2,24 @@
 
 Low-latency, zero-GUI keyboard and mouse sharing between Macs.
 
-> **S1 pre-alpha, macOS only.** Cable tests confirmed both crossings, cursor parking
+> **W1 pre-alpha, macOS only.** Cable tests confirmed both crossings, cursor parking
 > and typed letters. The mini posted trackpad scroll and momentum events.
 > Visible scroll behavior and the physical escape chord still need confirmation.
-> Build the same revision on both Macs. Version 2 changes scroll and timing fields.
+> Build the same revision on both Macs. Version 3 adds absolute pointer targets and duplicate suppression.
 > No installer, background service, pairing or automatic failover yet.
 
 ## Why
 
-Apple Universal Control often stutters or drops between Macs that sit right next to each other.
-On many networks it rides on AWDL, and the Wi-Fi radio keeps hopping between the router's channel
-and the AWDL channel. If you cannot change your router, you cannot fix it.
+Wireless input can stall even when two Macs sit beside each other.
+kopru measures delivery over the router and over a direct wireless path.
+It also supports a wired connection.
 
-S1 chooses a reachable link at startup. The Mac running `serve` is on the right;
-the Mac running `client` is on the left. Only the main display on each side is in scope.
+The Mac running `serve` is on the right. The Mac running `client` is on
+the left. Only the main display on each side is in scope.
 
-## Run S1
+## Run kopru
 
-**Use only trusted, isolated links and non-sensitive test input.** S1 sends unencrypted
+**Use only trusted, isolated links and non-sensitive test input.** kopru sends unencrypted
 UDP packets. Connected sockets restrict the source address and port; a random session
 cookie and sequence checks reject unsolicited or stale input. They do **not** authenticate
 the person or protect against an on-path attacker. Encryption and pairing arrive in S3.
@@ -64,9 +64,9 @@ Never type passwords during the test.
    ./target/release/kopru client --peer 'fe80::1%en5' 2>&1 | tee ~/kopru-dev/client.log
    ```
 
-   For a live launch over SSH, stop the old client and close its window first.
-   Launch the script in the logged-in desktop session. The client also checks
-   permissions at startup. Keep one kopru window per Mac.
+   Stop the previous client and reuse its Terminal window in the logged-in
+   desktop session. The client checks permissions at startup. Only use the
+   `open` command below if there is no existing kopru Terminal window.
 
    ```sh
    chmod +x ~/kopru-dev/run-client.command
@@ -111,11 +111,90 @@ Never type passwords during the test.
   classify an IPv6-only link-local Ethernet interface as USB-NCM. Check the printed
   interface. A matching client response, not just a route, marks a path reachable.
 - UDP ports are 48720 (sender/probe) and 48721 (client). Restart to change paths.
-  S1 does not retransmit input. A sequence gap aborts control rather than risking a
-  stuck key. Both ends expire control after two seconds of silence. The client releases
-  held keys and buttons when control ends. Test with the same keyboard layout.
+  The client ignores late copies. The next input or heartbeat restores a lost
+  pointer position. A missing key, button or scroll event ends the crossing
+  when the next packet reveals the gap. Both ends expire control after two
+  seconds of silence. The client releases held keys and buttons when control
+  ends. Test with the same keyboard layout.
 - Secure Input suspends sharing. A disabled event tap returns control locally before
   re-enabling itself. Avoid changing display layout or sleeping during a run.
+
+## W1 wireless tests
+
+The [channel 64 evaluation](docs/evals/2026-12-15-wifi-w1.md) compares both
+directions, first arrivals, lost packets, processor time and radio logs.
+Build the same revision on each Mac. Only use peers on a trusted network.
+
+When you supply one router Wi-Fi address and one AWDL address of the same
+Mac, kopru uses both by default. It requests voice service, sends one copy
+per path, and accepts the first arrival. The two addresses must return
+the same session cookie at startup. This check cannot authenticate a peer.
+For router Wi-Fi alone the default is two unmarked copies spaced 2 ms apart.
+Both configurations request interactive scheduling and disable extra warm probes.
+
+In the repeat with both paths, the estimated one-way p99 was 24.4 ms
+toward the mini and 28.1 ms toward the M3. The 20 ms goal remains open.
+These measurements end at socket receive, before desktop input posting.
+During five minutes of connected idle time, `serve` averaged 0.0700% of
+one core and `client` averaged 0.0367%.
+
+### Measure the network without desktop access
+
+Run the listener first in the mini checkout. Start the M3 command within ten
+seconds. Set `PEER` on each Mac to the other Mac's Wi-Fi address.
+Use fresh filenames for each run. These commands create no event taps and post no input.
+
+```sh
+# mini
+./target/release/kopru bench --wifi --listen --peer "$PEER" --samples 10000 \
+  --timeline baseline.mini.csv
+# M3
+./target/release/kopru bench --wifi --peer "$PEER" --samples 10000 \
+  --timeline baseline.m3.csv
+```
+
+Both sides send one probe every 4 ms and timestamp the first copy they read.
+The listener uses UDP port 48723 and the other endpoint uses 48722.
+Each timeline contains inbound one-way estimates and independent outbound
+round trips. An empty delay marks a missing inbound probe. The receiver
+estimates the clock difference using the shortest adjusted round trip.
+Asymmetry and clock drift can bias one-way estimates.
+
+Put both timeline files in one directory and run
+`python3 bench/analyze.py DIRECTORY --samples 10000`. The report groups
+consecutive delays over 20 ms into bursts. The optional M3 observer
+`python3 bench/radio.py --seconds 60 > DIRECTORY/radio.csv` records only
+event categories and timestamps. Start it before the probes.
+The [full matrix script](bench/wifi.sh) includes the observer.
+
+### Compare wireless options
+
+Use these flags with `bench --wifi`, `serve` or `client` on both Macs.
+In live use, only the sender schedules extra input copies and warm probes.
+
+| Flag | Effect |
+|---|---|
+| `--service none\|vo\|rv` | Leave the socket unmarked or request voice or responsive multimedia service. |
+| `--dscp 0\|46\|48` | Leave the IP header unmarked or request a differentiated services code point. |
+| `--copies 1\|2\|3` | Send this many copies of each input on each selected path. |
+| `--spacing-ms 0\|1\|2` | Schedule extra copies immediately or at this interval. |
+| `--warm-hz 0` or `100`–`200` | Disable extra probes or send them only during remote control or a sample train. |
+| `--qos interactive\|default` | Request user-interactive scheduling or inherit the launcher's scheduling. |
+| `--multipath` | Use one Wi-Fi peer and one explicit Apple Wireless Direct Link (AWDL) peer for the same Mac. |
+
+Use `kopru links` to find the current scoped address on each Mac.
+For direct delivery, specify only the other Mac's `fe80::…%awdl0` address.
+For two paths, supply both addresses of that same Mac. The optional
+`--multipath` flag requires both paths. Each socket accepts
+traffic only from its configured peer. Use fresh addresses after a network change.
+
+```sh
+# On each Mac, set both variables to the other Mac's addresses.
+# mini, in its existing Terminal window
+./target/release/kopru client --peer "$PEER" --peer "$PEER_AWDL"
+# M3, in its existing Terminal window
+./target/release/kopru serve --peer "$PEER" --peer "$PEER_AWDL"
+```
 
 ## S1 measurements
 

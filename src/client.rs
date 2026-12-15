@@ -12,6 +12,8 @@ struct Control {
     seq: u32,
     last: Instant,
     point: Point,
+    motion: Motion,
+    flags: u64,
     held_keys: [bool; 128],
     held_buttons: [bool; 32],
     other_button: u32,
@@ -19,13 +21,15 @@ struct Control {
 }
 
 impl Control {
-    fn new(index: usize, token: u64, point: Point) -> Self {
+    fn new(index: usize, token: u64, point: Point, motion: Motion) -> Self {
         Self {
             index,
             token,
             seq: 0,
             last: Instant::now(),
             point,
+            motion,
+            flags: 0,
             held_keys: [false; 128],
             held_buttons: [false; 32],
             other_button: 2,
@@ -34,15 +38,14 @@ impl Control {
     }
 
     fn inject(&mut self, input: Input, screen: Screen, received: u64) -> io::Result<Body> {
-        if matches!(input.kind, MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG)
-            && screen.motion(&mut self.point, input)
-        {
+        if input.is_motion() && screen.motion(&mut self.point, input) {
             eprintln!("return: right edge");
             return Ok(Body::Back);
         }
         mac::post(input, self.point, self.other_button)?;
         let posted = now();
         self.posted.record(input);
+        self.flags = input.event_flags();
         match input.kind {
             KEY_DOWN | KEY_UP | FLAGS => self.held_keys[input.first as usize] = mac::pressed(input),
             LEFT_DOWN | LEFT_UP | RIGHT_DOWN | RIGHT_UP | OTHER_DOWN | OTHER_UP => {
@@ -56,8 +59,60 @@ impl Control {
         Ok(Body::Ack { posted, received })
     }
 
-    fn accepts(&self, index: usize, packet: Packet) -> bool {
-        index == self.index && packet.token == self.token && packet.seq == self.seq.wrapping_add(1)
+    fn matches(&self, index: usize, packet: Packet) -> bool {
+        index == self.index && packet.token == self.token
+    }
+
+    // Only motion and beats can be skipped. Missing a key, button or scroll
+    // invalidates the crossing, so Drop can release any held inputs.
+    fn apply(
+        &mut self,
+        packet: Packet,
+        (width, height): (u16, u16),
+    ) -> Result<[Option<Input>; 2], ()> {
+        let (input, target) = match packet.body {
+            Body::Input(input, target) => (Some(input), target),
+            Body::Beat(target) => (None, target),
+            _ => return Err(()),
+        };
+        if target.critical != self.motion.critical || target.x >= width || target.y >= height {
+            return Err(());
+        }
+        let dx = i32::from(target.x) - i32::from(self.motion.x);
+        let dy = i32::from(target.y) - i32::from(self.motion.y);
+        self.motion = target;
+        self.seq = packet.seq;
+        self.last = Instant::now();
+        if let Some(event) = input {
+            if event.is_motion() {
+                return Ok([
+                    Some(Input {
+                        first: dx,
+                        second: dy,
+                        ..event
+                    }),
+                    None,
+                ]);
+            }
+            self.motion.critical = packet.seq;
+        }
+        // A beat or click can recover the final lost move or drag.
+        let kind = if self.held_buttons[0] {
+            LEFT_DRAG
+        } else if self.held_buttons[1] {
+            RIGHT_DRAG
+        } else if self.held_buttons[self.other_button as usize] {
+            OTHER_DRAG
+        } else {
+            MOVE
+        };
+        let recovery = (dx != 0 || dy != 0).then_some(Input {
+            kind,
+            first: dx,
+            second: dy,
+            flags: self.flags,
+        });
+        Ok([recovery, input])
     }
 }
 
@@ -108,7 +163,7 @@ struct Receiver {
 }
 
 impl Receiver {
-    fn cancel(&mut self, sockets: &[UdpSocket]) {
+    fn cancel(&mut self, sockets: &[UdpSocket], multipath: bool) {
         self.offer = None;
         if let Some(control) = self.active.take() {
             let packet = Packet {
@@ -117,7 +172,7 @@ impl Receiver {
                 stamp: 0,
                 body: Body::Back,
             };
-            let _ = send(&sockets[control.index], packet);
+            let _ = reply(sockets, control.index, multipath, packet);
         }
     }
 
@@ -127,7 +182,17 @@ impl Receiver {
         packet: Packet,
         screen: Screen,
         received: u64,
-    ) -> io::Result<Body> {
+    ) -> io::Result<Option<Body>> {
+        // First arrival wins. Late copies, including Enter, must not post,
+        // disarm the crossing or refresh its watchdog.
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|control| control.matches(index, packet) && packet.seq <= control.seq)
+        {
+            return Ok(None);
+        }
+        let (width, height) = screen.dimensions();
         if packet.body == Body::Hello && self.active.is_none() {
             let cookie = match self.offer {
                 Some((path, cookie, offered)) if path == index && offered.elapsed() < SILENCE => {
@@ -136,10 +201,11 @@ impl Receiver {
                 _ => nonce(),
             };
             self.offer = Some((index, cookie, Instant::now()));
-            return Ok(Body::Ready {
+            return Ok(Some(Body::Ready {
                 cookie,
-                time: now(),
-            });
+                width,
+                height,
+            }));
         }
         if let Body::Enter(row) = packet.body {
             if packet.seq == 0
@@ -160,35 +226,64 @@ impl Receiver {
                     point,
                     0,
                 )?;
-                self.active = Some(Control::new(index, packet.token, point));
+                self.active = Some(Control::new(
+                    index,
+                    packet.token,
+                    point,
+                    Motion::arrival((width, height), row),
+                ));
                 eprintln!("entry: posted");
-                return Ok(Body::Ack {
+                return Ok(Some(Body::Ack {
                     posted: 0,
                     received,
-                });
+                }));
             }
-            return Ok(Body::Back);
+            return Ok(Some(Body::Back));
         }
         let Some(control) = self.active.as_mut() else {
-            return Ok(Body::Back);
+            // A Leave or input that overtakes Enter retires its cookie. A
+            // delayed Enter must not activate a crossing already abandoned.
+            if self
+                .offer
+                .is_some_and(|(path, cookie, _)| path == index && cookie == packet.token)
+            {
+                self.offer = None;
+            }
+            return Ok(Some(Body::Back));
         };
-        if !control.accepts(index, packet) {
-            return Ok(Body::Back);
+        if !control.matches(index, packet) {
+            return Ok(Some(Body::Back));
         }
-        control.seq = packet.seq;
-        control.last = Instant::now();
-        match packet.body {
-            Body::Input(input) => control.inject(input, screen, received),
-            Body::Beat => Ok(Body::Ack {
-                posted: 0,
-                received,
-            }),
-            _ => Ok(Body::Back),
+        let Ok(actions) = control.apply(packet, (width, height)) else {
+            return Ok(Some(Body::Back));
+        };
+        let mut reply = Body::Ack {
+            posted: 0,
+            received,
+        };
+        for action in actions.into_iter().flatten() {
+            reply = control.inject(action, screen, received)?;
+            if reply == Body::Back {
+                break;
+            }
         }
+        Ok(Some(reply))
     }
 }
 
-pub fn run(sockets: Vec<UdpSocket>, bench_only: bool) -> io::Result<()> {
+fn reply(paths: &[UdpSocket], index: usize, multipath: bool, packet: Packet) -> io::Result<()> {
+    if !multipath {
+        return send(&paths[index], packet);
+    }
+    debug_assert_eq!(paths.len(), 2);
+    if packet.body == Body::Back {
+        crate::wifi::broadcast(paths, packet)
+    } else {
+        send(&paths[index], packet).or_else(|_| send(&paths[1 - index], packet))
+    }
+}
+
+pub fn run(sockets: Vec<UdpSocket>, bench_only: bool, multipath: bool) -> io::Result<()> {
     let screen = if bench_only {
         None
     } else {
@@ -209,7 +304,7 @@ pub fn run(sockets: Vec<UdpSocket>, bench_only: bool) -> io::Result<()> {
                 .as_ref()
                 .is_some_and(|control| control.last.elapsed() >= SILENCE)
         {
-            receiver.cancel(&sockets);
+            receiver.cancel(&sockets, multipath);
         }
         for (index, socket) in sockets.iter().enumerate() {
             if fds[index].revents == 0 || mac::stopping() {
@@ -239,11 +334,17 @@ pub fn run(sockets: Vec<UdpSocket>, bench_only: bool) -> io::Result<()> {
                     sent: now(),
                 }
             } else if let Some(display) = screen.filter(|_| !blocked) {
-                let response = receiver.handle(index, packet, display, received)?;
+                // Only an explicitly configured infra + AWDL pair shares a
+                // cookie and sequence. Other configured peers stay isolated.
+                let path = if multipath { 0 } else { index };
+                let Some(response) = receiver.handle(path, packet, display, received)? else {
+                    continue;
+                };
                 if response == Body::Back
-                    && receiver.active.as_ref().is_some_and(|control| {
-                        control.index == index && control.token == packet.token
-                    })
+                    && receiver
+                        .active
+                        .as_ref()
+                        .is_some_and(|control| control.matches(path, packet))
                 {
                     receiver.active = None;
                 }
@@ -251,13 +352,17 @@ pub fn run(sockets: Vec<UdpSocket>, bench_only: bool) -> io::Result<()> {
             } else {
                 continue;
             };
-            if let Err(error) = send(socket, Packet { body, ..packet }) {
-                receiver.cancel(&sockets);
+            if let Err(error) = reply(&sockets, index, multipath, Packet { body, ..packet }) {
+                if packet.body == Body::Ping {
+                    // Optional timing probes never change control ownership.
+                    continue;
+                }
+                receiver.cancel(&sockets, multipath);
                 eprintln!("send: {error}");
             }
         }
     }
-    receiver.cancel(&sockets);
+    receiver.cancel(&sockets, multipath);
     Ok(())
 }
 
@@ -282,13 +387,24 @@ mod tests {
             flags: 0,
         };
         let unsolicited = Packet {
-            body: Body::Input(input),
+            body: Body::Input(input, Motion::default()),
             ..packet
         };
         assert_eq!(
             receiver.handle(0, unsolicited, display, 0).unwrap(),
-            Body::Back
+            Some(Body::Back)
         );
+        receiver.offer = Some((0, 77, Instant::now()));
+        let leave = Packet {
+            body: Body::Leave,
+            seq: 1,
+            ..packet
+        };
+        assert_eq!(
+            receiver.handle(0, leave, display, 0).unwrap(),
+            Some(Body::Back)
+        );
+        assert!(receiver.offer.is_none());
         for offer in [
             None,
             Some((1, 77, Instant::now())),
@@ -296,24 +412,114 @@ mod tests {
             Some((0, 77, Instant::now() - SILENCE)),
         ] {
             receiver.offer = offer;
-            assert_eq!(receiver.handle(0, packet, display, 0).unwrap(), Body::Back);
+            assert_eq!(
+                receiver.handle(0, packet, display, 0).unwrap(),
+                Some(Body::Back)
+            );
             assert!(receiver.active.is_none());
         }
     }
 
     #[test]
-    fn rejects_wrong_path_session_and_sequence() {
-        let control = Control::new(0, 123, Point::default());
+    fn late_entry_and_duplicate_input_do_not_post_or_refresh_watchdog() {
+        let control = Control::new(0, 123, Point::default(), Motion::default());
         let next = Packet {
             token: 123,
             seq: 1,
             stamp: 0,
-            body: Body::Beat,
+            body: Body::Beat(Motion::default()),
         };
-        assert!(control.accepts(0, next));
-        assert!(!control.accepts(1, next));
-        assert!(!control.accepts(0, Packet { token: 124, ..next }));
-        assert!(!control.accepts(0, Packet { seq: 0, ..next }));
-        assert!(!control.accepts(0, Packet { seq: 2, ..next }));
+        assert!(!control.matches(1, next));
+        assert!(!control.matches(0, Packet { token: 124, ..next }));
+        let mut receiver = Receiver {
+            active: Some(control),
+            ..Receiver::default()
+        };
+        let active = receiver.active.as_mut().unwrap();
+        active.seq = 5;
+        let last = active.last;
+        let key = Input {
+            kind: KEY_DOWN,
+            first: 5,
+            second: 0,
+            flags: 0,
+        };
+        for packet in [
+            Packet {
+                seq: 0,
+                body: Body::Enter(0),
+                ..next
+            },
+            Packet {
+                seq: 5,
+                body: Body::Input(key, Motion::default()),
+                ..next
+            },
+            next,
+        ] {
+            assert_eq!(
+                receiver.handle(0, packet, Screen::default(), 0).unwrap(),
+                None
+            );
+        }
+        assert_eq!(receiver.active.unwrap().last, last);
+    }
+
+    #[test]
+    fn loss_at_a_boundary_recovers_before_click_and_missing_release_cancels() {
+        let size = (100, 100);
+        let mut target = Motion::arrival(size, 0);
+        let mut control = Control::new(0, 123, Point::default(), target);
+        let lost = Input {
+            kind: MOVE,
+            first: -150,
+            second: 3,
+            flags: 0,
+        };
+        target.advance(size, lost);
+        target.advance(size, Input { first: 7, ..lost });
+        assert_eq!(target.x, 7);
+        let down = Input {
+            kind: LEFT_DOWN,
+            first: 0,
+            second: 1,
+            flags: 0,
+        };
+        let packet = Packet {
+            token: 123,
+            seq: 3,
+            stamp: 0,
+            body: Body::Input(down, target),
+        };
+        let [Some(recovery), Some(click)] = control.apply(packet, size).unwrap() else {
+            panic!("missed recovery")
+        };
+        assert_eq!((recovery.first, recovery.second), (-85, 6));
+        assert_eq!(click, down);
+        control.held_buttons[0] = true;
+        target.critical = 3;
+        target.advance(size, Input { first: 1, ..lost });
+        let beat = Packet {
+            seq: 5,
+            body: Body::Beat(target),
+            ..packet
+        };
+        let actions = control.apply(beat, size);
+        control.held_buttons[0] = false;
+        let [Some(drag), None] = actions.unwrap() else {
+            panic!("missed drag")
+        };
+        assert_eq!((drag.kind, drag.first), (LEFT_DRAG, 1));
+        target.critical = 6;
+        assert!(control
+            .apply(
+                Packet {
+                    seq: 7,
+                    body: Body::Beat(target),
+                    ..beat
+                },
+                size
+            )
+            .is_err());
     }
 }

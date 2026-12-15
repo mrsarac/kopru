@@ -1,9 +1,8 @@
 use crate::bench::{InputCounts, Timings};
 use crate::mac::{self, Handle, Parked, Point, Screen, SecureInput};
-use crate::proto::{
-    Body, Input, Packet, INPUTS, KEY_DOWN, LEFT_DRAG, MOVE, OTHER_DRAG, RIGHT_DRAG, SCROLL,
-};
-use crate::transport::{nonce, now, receive, send, SILENCE, TICK};
+use crate::proto::{Body, Input, Motion, Packet, INPUTS, KEY_DOWN, MOVE, SCROLL};
+use crate::transport::{nonce, now, receive, SILENCE, TICK};
+use crate::wifi::{broadcast, Options, Schedule};
 use std::io;
 use std::net::UdpSocket;
 use std::os::fd::AsRawFd;
@@ -14,7 +13,8 @@ const ESCAPE_MODIFIERS: u64 = 0x1c0000;
 const KEY_K: i32 = 40;
 
 struct Sender {
-    socket: UdpSocket,
+    paths: Vec<UdpSocket>,
+    schedule: Schedule,
     screen: Screen,
     taps: [Handle; 2],
     secure: SecureInput,
@@ -25,6 +25,8 @@ struct Sender {
     next_tick: Instant,
     token: u64,
     seq: u32,
+    remote_size: (u16, u16),
+    motion: Motion,
     last_ack: Option<u32>,
     hello: u64,
     arm_at: Instant,
@@ -33,9 +35,16 @@ struct Sender {
 }
 
 impl Sender {
-    fn new(socket: UdpSocket, screen: Screen, ready: Packet, end: u64) -> io::Result<Self> {
+    fn new(
+        paths: Vec<UdpSocket>,
+        screen: Screen,
+        ready: Packet,
+        end: u64,
+        options: Options,
+    ) -> io::Result<Self> {
         let mut sender = Self {
-            socket,
+            paths,
+            schedule: Schedule::new(options),
             screen,
             taps: [null_mut(); 2],
             secure: SecureInput::default(),
@@ -46,6 +55,8 @@ impl Sender {
             next_tick: Instant::now() + TICK,
             token: 0,
             seq: 0,
+            remote_size: (0, 0),
+            motion: Motion::default(),
             last_ack: None,
             hello: ready.token,
             arm_at: Instant::now(),
@@ -63,8 +74,15 @@ impl Sender {
             stamp,
             body,
         };
-        self.seq = self.seq.wrapping_add(1);
-        send(&self.socket, packet)
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("sequence exhausted"))?;
+        if matches!(body, Body::Input(..) | Body::Enter(_)) {
+            self.schedule.submit(&self.paths, packet)
+        } else {
+            broadcast(&self.paths, packet)
+        }
     }
 
     fn release(&mut self, reason: &str) {
@@ -80,6 +98,7 @@ impl Sender {
             self.sent.report("sent");
             self.timings.finish();
         }
+        self.schedule.stop();
         self.token = 0;
         self.hello = 0;
     }
@@ -94,15 +113,20 @@ impl Sender {
             } else if self.last.elapsed() >= SILENCE || self.secure.enabled() {
                 self.release("watchdog or Secure Input");
             } else {
+                if input.is_motion() {
+                    self.motion.advance(self.remote_size, input);
+                }
+                let body = Body::Input(input, self.motion);
+                if !input.is_motion() {
+                    self.motion.critical = self.seq;
+                }
                 self.timings.sending(self.seq, tap, now());
-                if self.transmit(Body::Input(input), stamp).is_err() {
+                if self.transmit(body, stamp).is_err() {
                     self.release("send failed");
                 } else {
                     self.sent.record(input);
-                    // The warp can block in WindowServer. Send the original
-                    // deltas first, then pin before returning from this tap.
-                    if matches!(input.kind, MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG)
-                        && self.cursor.as_ref().is_some_and(|cursor| !cursor.pin())
+                    // Send the destination before a potentially blocking warp.
+                    if input.is_motion() && self.cursor.as_ref().is_some_and(|cursor| !cursor.pin())
                     {
                         self.release("cannot hold cursor");
                     }
@@ -128,6 +152,7 @@ impl Sender {
         self.cursor = Some(cursor);
         self.captured = InputCounts::default();
         self.sent = InputCounts::default();
+        self.motion = Motion::arrival(self.remote_size, row);
         self.seq = 0;
         self.last_ack = None;
         self.hello = 0;
@@ -135,6 +160,7 @@ impl Sender {
             self.release("entry failed");
             return false;
         }
+        self.schedule.start(self.token);
         eprintln!("remote: Control+Option+Command+K to return");
         true
     }
@@ -145,14 +171,18 @@ impl Sender {
             return;
         }
         match packet.body {
-            Body::Ready { cookie, .. }
-                if self.cursor.is_none()
-                    && packet.token == self.hello
-                    && packet.stamp <= end
-                    && end - packet.stamp < SILENCE.as_nanos() as u64 =>
+            Body::Ready {
+                cookie,
+                width,
+                height,
+            } if self.cursor.is_none()
+                && packet.token == self.hello
+                && packet.stamp <= end
+                && end - packet.stamp < SILENCE.as_nanos() as u64 =>
             {
                 self.hello = 0;
                 self.token = cookie;
+                self.remote_size = (width, height);
                 self.last = Instant::now();
             }
             Body::Back if packet.token == self.token => self.release("peer returned control"),
@@ -186,13 +216,13 @@ impl Sender {
                 cursor.sample("during");
                 if !cursor.pin() {
                     self.release("cannot hold cursor");
-                } else if self.transmit(Body::Beat, 0).is_err() {
+                } else if self.transmit(Body::Beat(self.motion), 0).is_err() {
                     self.release("heartbeat failed");
                 }
             } else {
                 self.hello = nonce();
-                let _ = send(
-                    &self.socket,
+                let _ = broadcast(
+                    &self.paths,
                     Packet {
                         token: self.hello,
                         seq: 0,
@@ -207,7 +237,9 @@ impl Sender {
         } else {
             self.next_tick.min(self.last + SILENCE)
         };
-        deadline.saturating_duration_since(Instant::now())
+        self.schedule
+            .service(&self.paths, deadline)
+            .saturating_duration_since(Instant::now())
     }
 }
 
@@ -267,6 +299,7 @@ extern "C" {
         callback: unsafe extern "C" fn(Handle, usize, Handle),
         context: *const DescriptorContext,
     ) -> Handle;
+    fn CFFileDescriptorGetNativeDescriptor(fd: Handle) -> i32;
     fn CFFileDescriptorEnableCallBacks(fd: Handle, mask: usize);
     fn CFFileDescriptorCreateRunLoopSource(allocator: Handle, fd: Handle, order: isize) -> Handle;
     fn CFFileDescriptorInvalidate(fd: Handle);
@@ -274,25 +307,33 @@ extern "C" {
 
 unsafe extern "C" fn on_reply(fd: Handle, _: usize, data: Handle) {
     let sender = &mut *data.cast::<Sender>();
-    match receive(&sender.socket) {
-        Ok(Some((packet, end))) => sender.reply(packet, end),
-        Ok(None) => {}
-        Err(_) => sender.release("socket error"),
+    let native = CFFileDescriptorGetNativeDescriptor(fd);
+    if let Some(socket) = sender
+        .paths
+        .iter()
+        .find(|socket| socket.as_raw_fd() == native)
+    {
+        match receive(socket) {
+            Ok(Some((packet, end))) => sender.reply(packet, end),
+            Ok(None) => {}
+            Err(_) if sender.paths.len() == 1 => sender.release("socket error"),
+            Err(_) => {} // The other path can still ACK. The watchdog bounds silence.
+        }
     }
     CFFileDescriptorEnableCallBacks(fd, 1);
 }
 
 struct Sources {
     taps: [Handle; 2],
-    fd: Handle,
+    fds: Vec<Handle>,
 }
 
 impl Drop for Sources {
     fn drop(&mut self) {
         unsafe {
-            if !self.fd.is_null() {
-                CFFileDescriptorInvalidate(self.fd);
-                mac::CFRelease(self.fd);
+            for &fd in &self.fds {
+                CFFileDescriptorInvalidate(fd);
+                mac::CFRelease(fd);
             }
             for tap in self.taps {
                 if !tap.is_null() {
@@ -313,8 +354,8 @@ unsafe fn add_source(source: Handle) -> io::Result<()> {
     Ok(())
 }
 
-pub fn run(socket: UdpSocket, ready: Packet, end: u64) -> io::Result<()> {
-    let mut sender = Sender::new(socket, Screen::main()?, ready, end)?;
+pub fn run(paths: Vec<UdpSocket>, ready: Packet, end: u64, options: Options) -> io::Result<()> {
+    let mut sender = Sender::new(paths, Screen::main()?, ready, end, options)?;
     // Keep the normal taps and idle handshakes running during the CPU
     // measurement, but leave accidental edge crossings local.
     if std::env::var("KOPRU_BENCH_IDLE").as_deref() == Ok("1") {
@@ -356,30 +397,24 @@ pub fn run(socket: UdpSocket, ready: Packet, end: u64) -> io::Result<()> {
                 "cannot create active event tap; check Accessibility and Input Monitoring",
             ));
         }
-        let sources = Sources {
+        let mut sources = Sources {
             taps: sender.taps,
-            fd: CFFileDescriptorCreate(
-                null_mut(),
-                sender.socket.as_raw_fd(),
-                0,
-                on_reply,
-                &context,
-            ),
+            fds: Vec::with_capacity(sender.paths.len()),
         };
-        if sources.fd.is_null() {
-            return Err(io::Error::other("cannot watch UDP socket"));
+        for socket in &sender.paths {
+            let fd = CFFileDescriptorCreate(null_mut(), socket.as_raw_fd(), 0, on_reply, &context);
+            if fd.is_null() {
+                return Err(io::Error::other("cannot watch UDP socket"));
+            }
+            sources.fds.push(fd);
+            add_source(CFFileDescriptorCreateRunLoopSource(null_mut(), fd, 0))?;
+            CFFileDescriptorEnableCallBacks(fd, 1);
         }
         for tap in sender.taps {
             if !tap.is_null() {
                 add_source(CFMachPortCreateRunLoopSource(null_mut(), tap, 0))?;
             }
         }
-        add_source(CFFileDescriptorCreateRunLoopSource(
-            null_mut(),
-            sources.fd,
-            0,
-        ))?;
-        CFFileDescriptorEnableCallBacks(sources.fd, 1);
         for tap in sender.taps {
             if !tap.is_null() {
                 mac::CGEventTapEnable(tap, true);
@@ -400,7 +435,7 @@ pub fn run(socket: UdpSocket, ready: Packet, end: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{Scroll, FLAGS, KEY_UP, LEFT_DOWN, LEFT_UP};
+    use crate::proto::{Scroll, FLAGS, KEY_UP, LEFT_DOWN, LEFT_DRAG, LEFT_UP};
 
     fn ready() -> Packet {
         Packet {
@@ -409,7 +444,8 @@ mod tests {
             stamp: 10,
             body: Body::Ready {
                 cookie: 9,
-                time: 20,
+                width: 1920,
+                height: 1080,
             },
         }
     }
@@ -418,7 +454,14 @@ mod tests {
     fn silence_disarms_capture_and_old_replies_cannot_rearm_it() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let ready = ready();
-        let mut sender = Sender::new(socket, Screen::default(), ready, 30).unwrap();
+        let mut sender = Sender::new(
+            vec![socket],
+            Screen::default(),
+            ready,
+            30,
+            Options::default(),
+        )
+        .unwrap();
         assert_eq!(sender.token, 9);
         sender.last = Instant::now() - SILENCE;
         sender.deadline();
@@ -494,8 +537,14 @@ mod tests {
         mac::interactive()?;
         let (ready, end) = transport::request(&socket, nonce(), 0, Body::Hello)?;
         let _restore = Restore(mac::cursor_position().unwrap());
-        let mut sender = Sender::new(socket, Screen::main()?, ready, end)?;
-        let mut fds = [transport::descriptor(&sender.socket)];
+        let mut sender = Sender::new(
+            vec![socket],
+            Screen::main()?,
+            ready,
+            end,
+            Options::default(),
+        )?;
+        let mut fds = [transport::descriptor(&sender.paths[0])];
         // Move by one point around the arrival location. Each input must
         // receive a real ACK before the next. No clicks, text or shortcuts
         // are posted to an app, and no global event tap is installed.
@@ -508,7 +557,7 @@ mod tests {
             };
             assert!(dispatch(&mut sender, input));
             transport::wait(&mut fds, TICK)?;
-            let Some((reply, end)) = receive(&sender.socket)? else {
+            let Some((reply, end)) = receive(&sender.paths[0])? else {
                 sender.release("cable test interrupted");
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -550,7 +599,13 @@ mod tests {
         socket.connect(peer.local_addr()?)?;
         peer.connect(socket.local_addr()?)?;
         peer.set_read_timeout(Some(TICK))?;
-        let mut sender = Sender::new(socket, Screen::main()?, ready(), 30)?;
+        let mut sender = Sender::new(
+            vec![socket],
+            Screen::main()?,
+            ready(),
+            30,
+            Options::default(),
+        )?;
         let entry = Input {
             kind: MOVE,
             first: -1,
@@ -592,7 +647,9 @@ mod tests {
             };
             assert!(dispatch(&mut sender, input));
             assert_eq!(mac::cursor_position(), Some(parked));
-            assert_eq!(receive(&peer)?.unwrap().0.body, Body::Input(input));
+            assert!(
+                matches!(receive(&peer)?.unwrap().0.body, Body::Input(captured, _) if captured == input)
+            );
             expected.record(input);
         }
         for scroll in [
@@ -617,7 +674,9 @@ mod tests {
             }
             .with_scroll(scroll);
             assert!(dispatch(&mut sender, input));
-            assert_eq!(receive(&peer)?.unwrap().0.body, Body::Input(input));
+            assert!(
+                matches!(receive(&peer)?.unwrap().0.body, Body::Input(captured, _) if captured == input)
+            );
             expected.record(input);
         }
         assert_eq!(sender.captured, expected);
@@ -644,7 +703,7 @@ mod tests {
         sender.hello = ready().token;
         sender.reply(ready(), 30);
         assert!(dispatch(&mut sender, entry));
-        sender.socket = UdpSocket::bind("127.0.0.1:0")?; // No destination.
+        sender.paths[0] = UdpSocket::bind("127.0.0.1:0")?; // No destination.
         let key = Input { flags: 0, ..escape };
         assert!(dispatch(&mut sender, key));
         assert!(sender.cursor.is_none());

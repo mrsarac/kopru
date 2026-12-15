@@ -9,6 +9,7 @@ pub enum Kind {
     UsbNcm,
     Ethernet,
     Wifi,
+    Awdl,
     Loopback,
 }
 
@@ -19,6 +20,7 @@ impl fmt::Display for Kind {
             Self::UsbNcm => "USB-NCM",
             Self::Ethernet => "Ethernet",
             Self::Wifi => "Wi-Fi",
+            Self::Awdl => "AWDL",
             Self::Loopback => "Loopback",
         })
     }
@@ -213,6 +215,8 @@ unsafe fn candidate(ifa: &libc::ifaddrs, fd: RawFd) -> Option<Link> {
     let kind = match name {
         "lo0" if local.ip() == Ipv4Addr::LOCALHOST => Kind::Loopback,
         "bridge0" => Kind::Thunderbolt,
+        // Only a peer explicitly scoped to this interface can select AWDL.
+        "awdl0" if matches!(local, SocketAddr::V6(v6) if v6.scope_id() != 0) => Kind::Awdl,
         _ => {
             name.strip_prefix("en")?.parse::<u32>().ok()?;
             en_kind(fd, bsd_name)
@@ -291,6 +295,7 @@ mod tests {
         use Kind::*;
         let mut links = [
             link("lo0", Loopback, "127.0.0.1"),
+            link("awdl0", Awdl, "fe80::1%16"),
             link("en0", Wifi, "192.168.1.1"),
             link("en1", Ethernet, "10.0.0.1"),
             link("en13", Ethernet, "fe80::1%17"),
@@ -299,7 +304,7 @@ mod tests {
         prioritize(&mut links);
         assert_eq!(
             links.map(|link| link.kind),
-            [Thunderbolt, UsbNcm, Ethernet, Wifi, Loopback]
+            [Thunderbolt, UsbNcm, Ethernet, Wifi, Awdl, Loopback]
         );
     }
 
@@ -324,6 +329,18 @@ mod tests {
         assert!(!cable.matches(parse_peer("fe80::2%13").unwrap()));
         assert!(!cable.matches("[fe80::2]:0".parse().unwrap()));
         assert!(!cable.matches(parse_peer("10.0.0.2").unwrap()));
+    }
+
+    #[test]
+    fn awdl_only_matches_its_own_scope() {
+        let direct = link("awdl0", Kind::Awdl, "fe80::1%16");
+        let wifi = link("en0", Kind::Wifi, "fe80::3%12");
+        let peer = parse_peer("fe80::2%16").unwrap();
+        assert!(direct.matches(peer));
+        assert!(!wifi.matches(peer));
+        assert!(!direct.matches(parse_peer("fe80::2%12").unwrap()));
+        assert!(!direct.matches(parse_peer("fe80::1%16").unwrap()));
+        assert!(!direct.matches(parse_peer("192.168.1.2").unwrap()));
     }
 
     #[test]

@@ -125,8 +125,8 @@ impl Timings {
 }
 
 #[derive(Default)]
-struct Clock {
-    best: Option<(u64, i128)>,
+pub(crate) struct Clock {
+    pub(crate) best: Option<(u64, i128)>,
 }
 
 impl Clock {
