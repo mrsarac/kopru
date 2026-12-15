@@ -2,28 +2,109 @@
 
 Low-latency, zero-GUI keyboard and mouse sharing between Macs.
 
-> **W1 pre-alpha, macOS only.** Cable tests confirmed both crossings, cursor parking
-> and typed letters. The mini posted trackpad scroll and momentum events.
-> Visible scroll behavior and the physical escape chord still need confirmation.
-> Build the same revision on both Macs. Version 3 adds absolute pointer targets and duplicate suppression.
-> No installer, background service, pairing or automatic failover yet.
-
-## Why
-
-Wireless input can stall even when two Macs sit beside each other.
-kopru measures delivery over the router and over a direct wireless path.
-It also supports a wired connection.
-
-The Mac running `serve` is on the right. The Mac running `client` is on
-the left. Only the main display on each side is in scope.
-
-## Run kopru
+> **S2a pre-alpha, macOS only.** Either Mac can control its neighbor.
+> Build the same revision on both Macs. No installer, background service,
+> cryptographic pairing or automatic failover yet.
 
 **Use only trusted, isolated links and non-sensitive test input.** kopru sends unencrypted
 UDP packets. Connected sockets restrict the source address and port; a random session
 cookie and sequence checks reject unsolicited or stale input. They do **not** authenticate
 the person or protect against an on-path attacker. Encryption and pairing arrive in S3.
 Never type passwords during the test.
+
+## S2a two-way control
+
+Run `kopru run` once per Mac. The edge names the boundary leading to the
+other Mac. The mini sits on the left, so its mouse crosses **right** to
+control the M3. The M3 crosses **left** to control the mini. Each Mac
+uses its own keyboard, mouse or trackpad. Only the main display participates.
+
+1. Build on both Macs and list the available addresses. On the mini,
+   work inside the checkout under `~/kopru-dev/` and set
+   `export PATH="/opt/homebrew/bin:$PATH" CARGO_HOME="$PWD/.cargo"` first.
+
+   ```sh
+   cargo build --release --locked
+   ./target/release/kopru links
+   ```
+
+2. On each Mac, set `PEER` to the other Mac's router Wi-Fi address.
+   Set `PEER_AWDL` to that same Mac's link-local address ending in
+   `%awdl0`. Use the current addresses. Stop any previous `serve`,
+   `client` or `run` process before starting live sharing.
+3. Check permissions in each Mac's existing Terminal window. Both Macs
+   need **Accessibility** and **Input Monitoring**. If either is false,
+   enable Terminal under System Settings → Privacy & Security for that
+   permission, quit Terminal, reopen it and repeat the check.
+
+   ```sh
+   # mini
+   ./target/release/kopru run --edge right --peer "$PEER" --check
+   # M3
+   ./target/release/kopru run --edge left --peer "$PEER" --check
+   ```
+
+4. Start both endpoints in the same windows. Either can start first.
+   Wait for `ready` on both.
+
+   ```sh
+   # mini
+   ./target/release/kopru run --edge right --peer "$PEER" --peer "$PEER_AWDL"
+   # M3
+   ./target/release/kopru run --edge left --peer "$PEER" --peer "$PEER_AWDL"
+   ```
+
+5. With the mini's own mouse, cross right. In a disposable M3 text
+   buffer, type a few letters, press Command+A, scroll the wheel and drag.
+   Return through the M3's left edge. With the M3's own pointer, move
+   inward first, cross left, repeat with two-finger scrolling and return right.
+
+### Control and recovery
+
+- One crossing owns input. The sender waits for an entry acknowledgment
+  before forwarding keys or clicks. A simultaneous request from the mini
+  wins a tie. A granted session keeps control until it ends.
+- The tap passes kopru's tagged events to local apps without forwarding
+  them. After return, move the physical pointer inward at least eight points
+  from the shared edge before crossing again.
+- **Control+Option+Command+K** on either keyboard ends a crossing.
+  Two seconds without a peer response or remote heartbeat ends control.
+  The receiver releases held keys and buttons. Secure Input also ends sharing.
+- `run` uses connected UDP port 48724. Supply the other Mac's cable address
+  as another `--peer` on each side to prefer a matching active wired link at
+  startup. Use the local interface suffix for scoped IPv6. Selection depends
+  on binding the interface. Restart to change paths.
+- The [W1 wireless defaults](#w1-wireless-tests) apply when using the router
+  and Apple Wireless Direct Link (AWDL). The two addresses must return
+  the same session cookie. This check does not authenticate the device.
+
+### Synthetic verification
+
+The two-Mac self-test uses dedicated port 48725. The test binary reconstructs
+tagged Core Graphics events in memory. It never posts test input to a desktop.
+In the existing shells, set the same peer variables as above and start both
+tests within 12 seconds.
+
+```sh
+# mini
+export KOPRU_TEST_EDGE=right
+# M3
+export KOPRU_TEST_EDGE=left
+# Both
+KOPRU_TEST_PEERS="$PEER,$PEER_AWDL" cargo test --release --locked --offline \
+  serve::two_way::two_macs -- --ignored --nocapture
+```
+
+On 15 December, the M3 and mini each reconstructed all 13 test events
+and returned across the correct edge. Each sequence included one signed
+line-wheel event and two pixel events, one with momentum. The final outward
+move triggers return and does not count as a posted move.
+Physical Bluetooth input and visible app behavior still need the live test.
+
+## Legacy one-way mode
+
+For the S1 and W1 commands below, the Mac running `serve` is on the right.
+The Mac running `client` is on the left. Only the sender captures input.
 
 1. Build on each Mac with stable Rust. Keep the mini's checkout and build under
    `~/kopru-dev/`. Run these commands from the checkout.
@@ -169,7 +250,7 @@ The [full matrix script](bench/wifi.sh) includes the observer.
 
 ### Compare wireless options
 
-Use these flags with `bench --wifi`, `serve` or `client` on both Macs.
+Use these flags with `run`, `bench --wifi`, `serve` or `client` on both Macs.
 In live use, only the sender schedules extra input copies and warm probes.
 
 | Flag | Effect |
@@ -345,6 +426,7 @@ the sender counts which stage took longest. Do not add independent percentiles.
 | Milestone | What |
 |---|---|
 | S1 | Spike: one Mac drives the other over the cable, measured |
+| S2a | Two-way control with the same role on each Mac |
 | S2 | Automatic link selection and failover |
 | S3 | Encryption and pairing |
 | S4 | TUI: setup, layout, status |
