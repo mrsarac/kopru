@@ -23,14 +23,16 @@ def stats(delays):
     )
 
 
-def summarize(path, arrivals):
+def summarize(path, arrivals, expected=None):
     delays = []
     lost = 0
     paths = Counter()
     starts = []
     previous_spike = None
     # The receiver emits one row per sequence, including missing packets.
-    for row in rows(path):
+    for seq, row in enumerate(rows(path), start=1):
+        if row["seq"] != str(seq):
+            raise ValueError(f"{path} expected sequence {seq}")
         if not row["delay_us"]:
             lost += 1
             continue
@@ -38,13 +40,17 @@ def summarize(path, arrivals):
         delays.append(delay)
         paths[row["path"]] += 1
         spike = delay > 20_000
-        if arrivals is not None:
-            arrivals.append((int(row["arrival_ms"]), spike))
+        start = None
         if spike:
-            seq = int(row["seq"])
             if previous_spike != seq - 1:
-                starts.append(int(row["epoch_ms"]))
+                start = int(row["epoch_ms"])
+                starts.append(start)
             previous_spike = seq
+        if arrivals is not None:
+            arrivals.append((int(row["arrival_ms"]), spike, start))
+    count = lost + len(delays)
+    if not count or (expected is not None and count != expected):
+        raise ValueError(f"{path} found {count} rows, expected {expected or 'a nonempty timeline'}")
     bins = Counter((b - a) // 25 * 25 for a, b in zip(starts, starts[1:]))
     dominant = ", ".join(f"{ms}–{ms + 24} ({n})" for ms, n in bins.most_common(3))
     return (
@@ -64,6 +70,16 @@ def overlap(times, events):
     return f"{hits}/{len(times)} ({hits / len(times):.1%})"
 
 
+def offsets(starts, events):
+    # Positive means the nearest log message preceded the burst onset.
+    bins = Counter()
+    for t in starts:
+        i = bisect_left(events, t)
+        nearest = min(events[max(0, i - 1):i + 1], key=lambda v: abs(t - v))
+        bins[((t - nearest + 5) // 10) * 10] += 1
+    return ", ".join(f"{ms:+d} ({n})" for ms, n in bins.most_common(3)) or "—"
+
+
 def radio(path, arrivals):
     snapshots = []
     events = defaultdict(list)
@@ -79,23 +95,29 @@ def radio(path, arrivals):
         return
     start, end = snapshots[0][0], snapshots[-1][0]
     groups = [[], []]
-    for t, spike in arrivals:
+    starts = []
+    for t, spike, departure in arrivals:
         if start + 20 <= t <= end - 20:
             groups[spike].append(t)
+            if departure is not None and start <= departure <= end:
+                starts.append(departure)
     print("\nM3 radio snapshots " + ", ".join(label for _, label in snapshots))
     print("\nM3 arrivals within ±20 ms of a log mention, pooled over observed runs.")
-    print("Overlap alone does not establish a channel switch or a cause.\n")
-    print("| Category | >20 ms | ≤20 ms |")
-    print("|---|---:|---:|")
+    print(f"For {len(starts)} bursts, the last column shows estimated departure minus nearest log time, rounded to 10 ms (counts).")
+    print("A positive offset means the log came first. Timing alone cannot establish cause.\n")
+    print("| Category | >20 ms | ≤20 ms | Top onset offsets (ms) |")
+    print("|---|---:|---:|---|")
     for label, times in sorted(events.items()):
         times.sort()
-        print(f"| {label} | {overlap(groups[1], times)} | {overlap(groups[0], times)} |")
+        print(f"| {label} | {overlap(groups[1], times)} | {overlap(groups[0], times)} | {offsets(starts, times)} |")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    root = parser.parse_args().directory
+    parser.add_argument("--samples", type=int, help="require exactly this many rows in each timeline")
+    args = parser.parse_args()
+    root = args.directory
     cases = sorted({p.name.rsplit(".", 2)[0] for suffix in ("m3", "mini")
                     for p in root.glob(f"*.{suffix}.csv")})
     if not cases:
@@ -110,7 +132,10 @@ def main():
             path = root / f"{case}.{receiver}.csv"
             if not path.exists():
                 parser.error(f"missing paired timeline {path}")
-            result = summarize(path, arrivals if receiver == "m3" else None)
+            try:
+                result = summarize(path, arrivals if receiver == "m3" else None, args.samples)
+            except ValueError as error:
+                parser.error(str(error))
             print(f"| {case} | {direction} | {result} |")
     if (root / "radio.csv").exists():
         radio(root / "radio.csv", arrivals)
