@@ -343,7 +343,8 @@ the hardware input stage where available. It carries signed pixel deltas, gestur
 and momentum phases, and discrete wheel steps. The callback test sent four
 scroll events, including one momentum event and one wheel event. On a
 subsequent live crossing both Macs counted 185 pixel scroll events, including
-119 momentum events. The physical wheel test remains open.
+119 momentum events. The owner later verified the mini's physical wheel
+in [S2a](#synthetic-verification).
 
 In the 1,729-event crossing, 33 inputs exceeded 5 ms. The longest stage for
 29 was delivery to the callback. For four it was the callback itself. In a
