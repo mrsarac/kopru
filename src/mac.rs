@@ -81,6 +81,7 @@ extern "C" {
     fn CGDisplayShowCursor(display: u32) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
     pub fn CGWarpMouseCursorPosition(point: Point) -> i32;
+    fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
     fn CGEventCreate(source: Handle) -> Handle;
     fn CGEventGetTimestamp(event: Handle) -> u64;
     fn CGEventGetLocation(event: Handle) -> Point;
@@ -262,7 +263,10 @@ impl Screen {
     }
 
     pub fn arrival(self, row: u16, edge: Edge) -> Point {
-        let target = Motion::arrival(self.dimensions(), row, edge);
+        self.location(Motion::arrival(self.dimensions(), row, edge))
+    }
+
+    pub fn location(self, target: Motion) -> Point {
         Point {
             horizontal: self.origin.horizontal + f64::from(target.x),
             vertical: self.origin.vertical + f64::from(target.y),
@@ -282,6 +286,14 @@ impl Screen {
             Edge::Right => input.first > 0 && point.horizontal >= right,
         }
     }
+}
+
+// Seed the physical button mask if capture begins or resumes mid-drag.
+// Core Graphics uses state ID 1 for kCGEventSourceStateHIDSystemState.
+pub fn hardware_buttons() -> u32 {
+    (0..32).fold(0, |mask, button| {
+        mask | (u32::from(unsafe { CGEventSourceButtonState(1, button) }) << button)
+    })
 }
 
 pub fn cursor_position() -> Option<Point> {

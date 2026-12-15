@@ -1,5 +1,6 @@
 mod bench;
 mod client;
+mod edge;
 mod links;
 mod mac;
 mod paths;
@@ -21,6 +22,7 @@ kopru bench --wifi [--listen] --peer IP --timeline NEW.csv [--samples N] [--inte
   [--service none|vo|rv] [--dscp 0|46|48] [--copies 1|2|3] [--spacing-ms 0|1|2]
   [--warm-hz 0|100..200] [--qos interactive|default] [--multipath --peer IP%awdl0]
 kopru run --edge left|right --peer IP [--peer IP]... [--check] [wireless options]
+  [--edge-push PX] [--edge-dwell MS]
 kopru serve --peer IP [--peer IP]... [--check] [wireless options]
 kopru client --peer IP [--peer IP]... [--bench-only | --check] [wireless options]
 Supply both Wi-Fi and AWDL addresses of one Mac for dual delivery.
@@ -86,6 +88,7 @@ fn run() -> io::Result<()> {
         return Ok(());
     }
     let mut edge = None;
+    let mut resistance = edge::Settings::default();
     let mut wireless = false;
     let mut bench_cfg = wireless_bench::Config::default();
     let mut overrides = Vec::new();
@@ -108,6 +111,20 @@ fn run() -> io::Result<()> {
                     Some("right") => Edge::Right,
                     _ => return Err(invalid()),
                 });
+            }
+            "--edge-push" | "--edge-dwell" if command == "run" => {
+                let value = args
+                    .next()
+                    .ok_or_else(invalid)?
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(invalid)?;
+                if arg == "--edge-push" {
+                    resistance.push = value;
+                } else {
+                    resistance.dwell = std::time::Duration::from_millis(value.into());
+                }
             }
             "--wifi" if command == "bench" => wireless = true,
             "--listen" if command == "bench" => {
@@ -174,7 +191,7 @@ fn run() -> io::Result<()> {
         } else {
             mac::signals()?;
         }
-        return serve::symmetric(paths, edge, options);
+        return serve::symmetric(paths, edge, resistance, options);
     }
     let paths = peers
         .iter()

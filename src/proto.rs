@@ -42,8 +42,19 @@ pub struct Scroll {
 }
 
 impl Input {
+    pub fn is_button(kind: u8) -> bool {
+        matches!(
+            kind,
+            LEFT_DOWN | LEFT_UP | RIGHT_DOWN | RIGHT_UP | OTHER_DOWN | OTHER_UP
+        )
+    }
+
+    pub fn is_drag(kind: u8) -> bool {
+        matches!(kind, LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG)
+    }
+
     pub fn is_motion(self) -> bool {
-        matches!(self.kind, MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG)
+        self.kind == MOVE || Self::is_drag(self.kind)
     }
 
     pub fn event_flags(self) -> u64 {
@@ -136,21 +147,14 @@ impl Motion {
         }
     }
 
-    pub fn advance(&mut self, (width, height): (u16, u16), input: Input, edge: Edge) {
-        // Keep a pending edge return latched until the peer receives it.
-        if self.x
-            != match edge {
-                Edge::Left => 0,
-                Edge::Right => width - 1,
-            }
-        {
-            self.x = i32::from(self.x)
-                .saturating_add(input.first)
-                .clamp(0, i32::from(width - 1)) as u16;
-            self.y = i32::from(self.y)
-                .saturating_add(input.second)
-                .clamp(0, i32::from(height - 1)) as u16;
-        }
+    pub fn advance(&mut self, (width, height): (u16, u16), input: Input) {
+        // A guarded edge can still be left or followed vertically.
+        self.x = i32::from(self.x)
+            .saturating_add(input.first)
+            .clamp(0, i32::from(width - 1)) as u16;
+        self.y = i32::from(self.y)
+            .saturating_add(input.second)
+            .clamp(0, i32::from(height - 1)) as u16;
     }
 }
 

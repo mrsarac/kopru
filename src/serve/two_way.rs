@@ -1,7 +1,10 @@
 // Exercise two real connected UDP endpoints. Only desktop parking and
 // CGEventPost are replaced in these tests. No app receives test input.
 use super::*;
-use crate::proto::{Scroll, FLAGS, KEY_UP, LEFT_DOWN, LEFT_DRAG, LEFT_UP};
+use crate::proto::{
+    Scroll, FLAGS, KEY_UP, LEFT_DOWN, LEFT_DRAG, LEFT_UP, OTHER_DOWN, OTHER_UP, RIGHT_DOWN,
+    RIGHT_UP,
+};
 use crate::transport::{descriptor, wait};
 
 fn endpoint(paths: Vec<UdpSocket>, edge: Edge) -> Endpoint {
@@ -74,7 +77,7 @@ fn direction(edge: Edge) -> i32 {
 }
 
 fn tap(ep: &mut Endpoint, input: Input, synthetic: bool) -> bool {
-    let x = if input.first == direction(ep.edge) {
+    let x = if input.first.signum() == direction(ep.edge) {
         if ep.edge == Edge::Right {
             199.0
         } else {
@@ -103,6 +106,8 @@ fn tap(ep: &mut Endpoint, input: Input, synthetic: bool) -> bool {
 fn request_entry(ep: &mut Endpoint) {
     let dx = direction(ep.edge);
     assert!(!tap(ep, movement(-dx), false));
+    assert!(!tap(ep, movement(dx * 500), false));
+    assert!(!tap(ep, movement(dx * 59), false));
     assert!(tap(ep, movement(dx), false));
     assert!(ep.cursor.is_some());
     assert!(ep.last_ack.is_none());
@@ -179,6 +184,9 @@ fn both_directions_preserve_wheel_drag_keys_and_hysteresis() {
         b.receiver.posted().report("reconstructed");
         assert!(tap(&mut a, movement(-direction(edge) * 500), false));
         read_one(&mut b, 0);
+        assert!(matches!(read_one(&mut a, 0), Body::Ack { .. }));
+        assert!(tap(&mut a, movement(-direction(edge) * 60), false));
+        read_one(&mut b, 0);
         assert_eq!(read_one(&mut a, 0), Body::Back);
         assert!(a.cursor.is_none() && !b.receiver.active());
         assert!(a.next_tick <= Instant::now() && b.next_tick <= Instant::now());
@@ -192,7 +200,78 @@ fn both_directions_preserve_wheel_drag_keys_and_hysteresis() {
             assert!(!ep.armed);
             assert!(!tap(ep, movement(-dx), false));
             assert!(ep.armed);
+            assert_eq!(ep.arm_at - ep.next_tick, Duration::from_millis(300));
+            assert!(!tap(ep, movement(dx * 500), false));
+            assert!(!tap(ep, movement(dx * 60), false));
+            ep.arm_at = Instant::now();
+            request_entry(ep);
         }
+    }
+}
+
+#[test]
+fn button_chords_block_local_entry_until_a_new_push_after_all_releases() {
+    for edge in [Edge::Right, Edge::Left] {
+        let (mut a, mut b) = pair(edge, 1);
+        offers(&mut a, &mut b);
+        let dx = direction(edge) * 100;
+        for (down, up, button) in [
+            (LEFT_DOWN, LEFT_UP, 0),
+            (RIGHT_DOWN, RIGHT_UP, 1),
+            (OTHER_DOWN, OTHER_UP, 31),
+        ] {
+            assert!(!tap(&mut a, movement(dx), false));
+            assert!(!tap(&mut a, input(down, button, 1, 0), false));
+            assert!(!tap(&mut a, input(OTHER_DOWN, 3, 1, 0), false));
+            assert!(!tap(&mut a, input(LEFT_DRAG, dx, 0, 0), false));
+            assert!(!tap(&mut a, input(OTHER_UP, 3, 1, 0), false));
+            assert!(!tap(&mut a, movement(dx), false));
+            assert!(!tap(&mut a, movement(dx), false));
+            assert!(!tap(&mut a, input(up, button, 1, 0), false));
+            assert!(!tap(&mut a, movement(dx), false));
+            assert!(!tap(&mut a, movement(-dx), false));
+        }
+        request_entry(&mut a);
+        assert!(!tap(&mut b, input(LEFT_DOWN, 0, 1, 0), false));
+        assert!(matches!(read_one(&mut b, 0), Body::Enter(_)));
+        assert_eq!(read_one(&mut a, 0), Body::Back);
+        assert!(!b.receiver.active());
+    }
+}
+
+#[test]
+fn remote_drag_can_leave_the_edge_and_return_needs_a_fresh_push() {
+    for edge in [Edge::Left, Edge::Right] {
+        let (mut a, mut b) = pair(edge, 1);
+        enter(&mut a, &mut b);
+        let dx = -direction(edge) * 100;
+        for event in [
+            input(LEFT_DOWN, 0, 1, 0),
+            input(LEFT_DRAG, dx, 0, 0),
+            movement(dx),
+            movement(dx),
+            input(LEFT_DRAG, -dx, 0, 0),
+            input(LEFT_UP, 0, 1, 0),
+            input(MOVE, dx, -100, 0),
+            movement(dx),
+            movement(dx),
+            input(MOVE, dx, 50, 0),
+            movement(-dx),
+            movement(dx),
+            movement(dx.signum() * 59),
+        ] {
+            assert!(tap(&mut a, event, false));
+            if event.kind == LEFT_UP {
+                assert!(a.motion.x > 0 && a.motion.x < 199);
+            }
+            assert!(matches!(read_one(&mut b, 0), Body::Input(..)));
+            assert!(matches!(read_one(&mut a, 0), Body::Ack { .. }));
+            assert!(b.receiver.active());
+        }
+        assert!(tap(&mut a, movement(dx.signum()), false));
+        read_one(&mut b, 0);
+        assert_eq!(read_one(&mut a, 0), Body::Back);
+        assert!(a.cursor.is_none() && !b.receiver.active());
     }
 }
 
@@ -327,7 +406,7 @@ fn two_macs() -> io::Result<()> {
             expected.record(event);
         }
         if edge == source {
-            until(&mut ep, |ep| ep.token != 0)?;
+            until(&mut ep, |ep| ep.token != 0 && Instant::now() >= ep.arm_at)?;
             request_entry(&mut ep);
             until(&mut ep, |ep| ep.last_ack == Some(0))?;
             for event in sequence(edge) {
@@ -341,7 +420,10 @@ fn two_macs() -> io::Result<()> {
             assert_eq!(ep.captured, expected);
             assert_eq!(ep.sent, expected);
             ep.sent.report("synthetic confirmed before return");
+            let seq = ep.seq;
             assert!(tap(&mut ep, movement(-direction(edge) * 500), false));
+            until(&mut ep, |ep| ep.last_ack == Some(seq))?;
+            assert!(tap(&mut ep, movement(-direction(edge) * 60), false));
             until(&mut ep, |ep| ep.cursor.is_none())?;
         } else {
             until(&mut ep, |ep| ep.receiver.active())?;

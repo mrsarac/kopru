@@ -1,16 +1,18 @@
 use crate::bench::InputCounts;
+use crate::edge::Resistance;
 use crate::mac::{self, Point, Screen, SecureInput};
 use crate::proto::*;
 use crate::transport::{descriptor, nonce, now, receive, send, wait, SILENCE, TICK};
 use std::io;
 use std::net::UdpSocket;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 struct Control {
     index: usize,
     token: u64,
     seq: u32,
     last: Instant,
+    entered: Instant,
     point: Point,
     motion: Motion,
     flags: u64,
@@ -27,6 +29,7 @@ impl Control {
             token,
             seq: 0,
             last: Instant::now(),
+            entered: Instant::now(),
             point,
             motion,
             flags: 0,
@@ -43,8 +46,10 @@ impl Control {
         screen: Screen,
         received: u64,
         edge: Edge,
+        legacy: bool,
     ) -> io::Result<Body> {
-        if input.is_motion() && screen.motion(&mut self.point, input, edge) {
+        let at_edge = input.is_motion() && screen.motion(&mut self.point, input, edge);
+        if legacy && at_edge {
             let side = match edge {
                 Edge::Left => "left",
                 Edge::Right => "right",
@@ -165,7 +170,35 @@ impl Drop for Control {
     }
 }
 
+#[derive(Default)]
+struct Returns {
+    accidental: u64,
+    intended: u64,
+    short: u64,
+    quick: u64,
+}
+
+impl Returns {
+    // This is a proxy for intent. Only normal edge returns belong in the
+    // denominator. Escape, rejected entries and network loss are independent.
+    fn record(&mut self, posted: &InputCounts, elapsed: Duration) {
+        let short = posted.moves() < 10;
+        let quick = elapsed < Duration::from_millis(500);
+        self.short += u64::from(short);
+        self.quick += u64::from(quick);
+        let likely_accidental = posted.only_moves() && (short || quick);
+        self.accidental += u64::from(likely_accidental);
+        self.intended += u64::from(!likely_accidental);
+        eprintln!(
+            "crossings: moves={} duration_ms={} likely_accidental={} total_accidental={} total_intended={} total_short={} total_quick={}",
+            posted.moves(), elapsed.as_millis(), likely_accidental, self.accidental,
+            self.intended, self.short, self.quick
+        );
+    }
+}
+
 pub(crate) struct Receiver {
+    returns: Returns,
     edge: Edge,
     active: Option<Control>,
     offer: Option<(usize, u64, Instant)>,
@@ -182,6 +215,7 @@ impl Receiver {
     pub fn new(edge: Edge) -> Self {
         Self {
             edge,
+            returns: Returns::default(),
             active: None,
             offer: None,
             secure: SecureInput::default(),
@@ -234,6 +268,7 @@ impl Receiver {
         packet: Packet,
         screen: Screen,
         received: u64,
+        mut resistance: Option<&mut Resistance>,
     ) -> io::Result<Option<Body>> {
         // First arrival wins. Late copies, including Enter, must not post,
         // disarm the crossing or refresh its watchdog.
@@ -273,6 +308,9 @@ impl Receiver {
                     point,
                     0,
                 )?;
+                if let Some(gate) = &mut resistance {
+                    gate.reset();
+                }
                 self.active = Some(Control::new(
                     index,
                     packet.token,
@@ -301,18 +339,46 @@ impl Receiver {
         if !control.matches(index, packet) {
             return Ok(Some(Body::Back));
         }
+        let gap = packet.seq != control.seq.wrapping_add(1);
         let Ok(actions) = control.apply(packet, (width, height)) else {
             // A matching Leave or critical sequence gap ends the session.
             // Dropping Control releases held input before the Back reply.
             self.active = None;
             return Ok(Some(Body::Back));
         };
+        if let Some(gate) = &mut resistance {
+            // A missing move could have left the edge between samples.
+            if gap {
+                gate.reset();
+            }
+            // apply() recovers dropped movement from absolute coordinates.
+            // At the boundary the recovered delta is zero. Only the original
+            // accepted MOVE carries pressure, never a recovered drag or beat.
+            if let Body::Input(input, target) = packet.body {
+                let row = screen.entry(screen.location(target), input, self.edge);
+                if control.held_buttons.contains(&true) || Input::is_button(input.kind) {
+                    gate.reset();
+                } else if input.is_motion()
+                    && gate.allows(row, input.first, Duration::from_nanos(packet.stamp))
+                {
+                    self.returns
+                        .record(&control.posted, control.entered.elapsed());
+                    let side = match self.edge {
+                        Edge::Left => "left",
+                        Edge::Right => "right",
+                    };
+                    eprintln!("return: {side} edge");
+                    self.active = None;
+                    return Ok(Some(Body::Back));
+                }
+            }
+        }
         let mut reply = Body::Ack {
             posted: 0,
             received,
         };
         for action in actions.into_iter().flatten() {
-            reply = control.inject(action, screen, received, self.edge)?;
+            reply = control.inject(action, screen, received, self.edge, resistance.is_none())?;
             if reply == Body::Back {
                 self.active = None;
                 return Ok(Some(Body::Back));
@@ -387,7 +453,7 @@ pub fn run(sockets: Vec<UdpSocket>, bench_only: bool, multipath: bool) -> io::Re
                 // Only an explicitly configured infra + AWDL pair shares a
                 // cookie and sequence. Other configured peers stay isolated.
                 let path = if multipath { 0 } else { index };
-                let Some(response) = receiver.handle(path, packet, display, received)? else {
+                let Some(response) = receiver.handle(path, packet, display, received, None)? else {
                     continue;
                 };
                 response
@@ -413,6 +479,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn classify_only_short_or_quick_pointer_only_visits_as_likely_accidental() {
+        let mut totals = Returns::default();
+        let mut posted = InputCounts::default();
+        let movement = Input {
+            kind: MOVE,
+            first: 1,
+            second: 0,
+            flags: 0,
+        };
+        for _ in 0..9 {
+            posted.record(movement);
+        }
+        totals.record(&posted, Duration::from_secs(2));
+        posted.record(movement);
+        totals.record(&posted, Duration::from_millis(499));
+        totals.record(&posted, Duration::from_millis(500));
+        posted.record(Input {
+            kind: LEFT_DOWN,
+            first: 0,
+            ..movement
+        });
+        totals.record(&posted, Duration::from_millis(100));
+        assert_eq!((totals.accidental, totals.intended), (2, 2));
+        assert_eq!((totals.short, totals.quick), (1, 2));
+    }
+
+    #[test]
+    fn return_uses_sender_intervals_and_discards_pressure_across_a_gap() {
+        let screen = Screen::test(200, 101);
+        let mut receiver = Receiver::new(Edge::Left);
+        let mut gate = Resistance::default();
+        gate.settings.dwell = Duration::from_millis(150);
+        let row = 32768;
+        receiver.active = Some(Control::new(
+            0,
+            123,
+            screen.arrival(row, Edge::Left),
+            Motion::arrival(screen.dimensions(), row, Edge::Left),
+        ));
+        let target = Motion {
+            x: 0,
+            y: 50,
+            critical: 0,
+        };
+        // The entire burst is delivered at once. Packet 3 is missing.
+        for (seq, ms, dx) in [
+            (1, 0, -100),
+            (2, 60, -59),
+            (4, 100, -1),
+            (5, 180, -1),
+            (6, 250, -1),
+        ] {
+            let packet = Packet {
+                token: 123,
+                seq,
+                stamp: ms * 1_000_000,
+                body: Body::Input(
+                    Input {
+                        kind: MOVE,
+                        first: dx,
+                        second: 0,
+                        flags: 0,
+                    },
+                    target,
+                ),
+            };
+            let response = receiver
+                .handle(0, packet, screen, 1, Some(&mut gate))
+                .unwrap();
+            if seq < 6 {
+                assert!(matches!(response, Some(Body::Ack { .. })));
+                assert_eq!(
+                    receiver
+                        .handle(0, packet, screen, 1, Some(&mut gate))
+                        .unwrap(),
+                    None
+                );
+            } else {
+                assert_eq!(response, Some(Body::Back));
+            }
+        }
+        assert_eq!(receiver.returns.accidental, 1);
+    }
+
+    #[test]
     fn input_needs_entry_with_a_recent_path_specific_offer() {
         let mut receiver = Receiver::default();
         let display = Screen::default();
@@ -433,7 +584,7 @@ mod tests {
             ..packet
         };
         assert_eq!(
-            receiver.handle(0, unsolicited, display, 0).unwrap(),
+            receiver.handle(0, unsolicited, display, 0, None).unwrap(),
             Some(Body::Back)
         );
         receiver.offer = Some((0, 77, Instant::now()));
@@ -443,7 +594,7 @@ mod tests {
             ..packet
         };
         assert_eq!(
-            receiver.handle(0, leave, display, 0).unwrap(),
+            receiver.handle(0, leave, display, 0, None).unwrap(),
             Some(Body::Back)
         );
         assert!(receiver.offer.is_none());
@@ -455,7 +606,7 @@ mod tests {
         ] {
             receiver.offer = offer;
             assert_eq!(
-                receiver.handle(0, packet, display, 0).unwrap(),
+                receiver.handle(0, packet, display, 0, None).unwrap(),
                 Some(Body::Back)
             );
             assert!(receiver.active.is_none());
@@ -500,7 +651,9 @@ mod tests {
             next,
         ] {
             assert_eq!(
-                receiver.handle(0, packet, Screen::default(), 0).unwrap(),
+                receiver
+                    .handle(0, packet, Screen::default(), 0, None)
+                    .unwrap(),
                 None
             );
         }
@@ -543,7 +696,7 @@ mod tests {
                 ),
             ] {
                 assert_eq!(
-                    receiver.handle(path, packet, screen, 0).unwrap(),
+                    receiver.handle(path, packet, screen, 0, None).unwrap(),
                     Some(Body::Back)
                 );
                 assert_eq!(receiver.deadline(), deadline);
@@ -551,7 +704,7 @@ mod tests {
             }
             assert_eq!(
                 receiver
-                    .handle(0, Packet { body, ..leave }, screen, 0)
+                    .handle(0, Packet { body, ..leave }, screen, 0, None)
                     .unwrap(),
                 Some(Body::Back)
             );
@@ -572,8 +725,8 @@ mod tests {
             second: 3,
             flags: 0,
         };
-        target.advance(size, lost, Edge::Right);
-        target.advance(size, Input { first: 7, ..lost }, Edge::Right);
+        target.advance(size, lost);
+        target.advance(size, Input { first: 7, ..lost });
         assert_eq!(target.x, 7);
         let down = Input {
             kind: LEFT_DOWN,
@@ -594,7 +747,7 @@ mod tests {
         assert_eq!(click, down);
         control.held_buttons[0] = true;
         target.critical = 3;
-        target.advance(size, Input { first: 1, ..lost }, Edge::Right);
+        target.advance(size, Input { first: 1, ..lost });
         let beat = Packet {
             seq: 5,
             body: Body::Beat(target),

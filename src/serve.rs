@@ -1,5 +1,6 @@
 use crate::bench::{InputCounts, Timings};
 use crate::client::{self, Receiver};
+use crate::edge::{Resistance, Settings, COOLDOWN};
 use crate::mac::{self, Handle, Parked, Point, Screen, SecureInput};
 use crate::proto::{Body, Edge, Input, Motion, Packet, INPUTS, KEY_DOWN, MOVE, SCROLL};
 use crate::transport::{nonce, now, receive, SILENCE, TICK};
@@ -22,6 +23,7 @@ struct Endpoint {
     symmetric: bool,
     receiver: Receiver,
     armed: bool,
+    gate: Resistance,
     ready_path: Option<(usize, Body)>,
     pending: VecDeque<(Input, u64, u64)>,
     paths: Vec<UdpSocket>,
@@ -72,6 +74,7 @@ impl Endpoint {
             symmetric,
             receiver: Receiver::new(edge),
             armed: true,
+            gate: Resistance::default(),
             pending: VecDeque::with_capacity(MAX_PENDING),
             ready_path: None,
             paths,
@@ -119,13 +122,20 @@ impl Endpoint {
         }
     }
 
+    fn returned(&mut self) {
+        self.armed = false;
+        self.next_tick = Instant::now();
+        self.arm_at = self.next_tick + COOLDOWN;
+        self.gate.reset();
+    }
+
     fn release(&mut self, reason: &str) {
+        self.gate.reset();
         let silence = self.last.elapsed();
         if let Some(cursor) = self.cursor.take() {
             drop(cursor);
             if self.symmetric {
-                self.armed = false;
-                self.next_tick = Instant::now();
+                self.returned();
             }
             let _ = self.transmit(Body::Leave, 0);
             eprintln!(
@@ -147,16 +157,17 @@ impl Endpoint {
         self.release(reason);
         if self.receiver.active() {
             eprintln!("local: {reason} (stopped receiving)");
-            self.armed = false;
-            self.next_tick = Instant::now();
+            self.returned();
         }
         self.receiver.cancel(&self.paths, self.paths.len() == 2);
     }
 
     fn forward(&mut self, input: Input, stamp: u64, tap: u64) -> io::Result<()> {
         if input.is_motion() {
-            self.motion
-                .advance(self.remote_size, input, self.edge.opposite());
+            // Only legacy serve latches its immediate right-edge return.
+            if self.symmetric || self.motion.x != self.remote_size.0 - 1 {
+                self.motion.advance(self.remote_size, input);
+            }
         }
         let body = Body::Input(input, self.motion);
         if !input.is_motion() {
@@ -169,6 +180,16 @@ impl Endpoint {
     }
 
     fn handle(&mut self, input: Input, point: Point, stamp: u64, tap: u64) -> bool {
+        if self.symmetric && Input::is_button(input.kind) {
+            self.gate.reset();
+            if let Some(bit) = 1u32.checked_shl(input.first as u32) {
+                if mac::pressed(input) {
+                    self.gate.buttons |= bit;
+                } else {
+                    self.gate.buttons &= !bit;
+                }
+            }
+        }
         if self.receiver.active() {
             // The receiving Mac keeps its physical keyboard, including escape.
             if escape(input) {
@@ -177,6 +198,17 @@ impl Endpoint {
             }
             return false;
         }
+        // Preserve the sender's motion intervals across Wi-Fi delay and
+        // buffering before grant. No synchronization of the two clocks needed.
+        let stamp = if self.symmetric {
+            if stamp == 0 {
+                tap
+            } else {
+                self.timebase.event_ns(stamp, tap)
+            }
+        } else {
+            stamp
+        };
         if self.cursor.is_some() {
             self.captured.record(input);
             if escape(input) {
@@ -205,14 +237,22 @@ impl Endpoint {
             self.armed = self.screen.rearmed(point, input, self.edge);
             return false;
         }
-        let Some(row) = self.screen.entry(point, input, self.edge) else {
+        if self.token == 0 || Instant::now() < self.arm_at || self.last.elapsed() >= SILENCE {
+            self.gate.reset();
+            return false;
+        }
+        let row = self.screen.entry(point, input, self.edge);
+        if self.symmetric
+            && !self
+                .gate
+                .allows(row, input.first, Duration::from_nanos(stamp))
+        {
+            return false;
+        }
+        let Some(row) = row else {
             return false;
         };
-        if self.token == 0
-            || Instant::now() < self.arm_at
-            || self.last.elapsed() >= SILENCE
-            || self.secure.enabled()
-        {
+        if self.secure.enabled() {
             return false;
         }
         let Ok(cursor) = Parked::new(point, self.edge) else {
@@ -361,6 +401,18 @@ impl Endpoint {
         // wins a tie between pending requests. A granted crossing always wins.
         // Never yield to an unrecognized cookie, even during arbitration.
         let entering = self.receiver.can_enter(0, packet);
+        if entering && (self.gate.buttons != 0 || Instant::now() < self.arm_at) {
+            self.receiver.cancel(&self.paths, dual);
+            return client::reply(
+                &self.paths,
+                index,
+                dual,
+                Packet {
+                    body: Body::Back,
+                    ..packet
+                },
+            );
+        }
         if self.cursor.is_some() {
             if entering && self.last_ack.is_none() && self.edge == Edge::Left {
                 self.release("simultaneous entry, yielding to right edge");
@@ -383,11 +435,14 @@ impl Endpoint {
         // In run mode only one logical peer can own the session. Both
         // connected paths use the same receiver and deduplication state.
         let receiving = self.receiver.active();
-        if let Some(body) = self.receiver.handle(0, packet, self.screen, end)? {
+        if let Some(body) =
+            self.receiver
+                .handle(0, packet, self.screen, end, Some(&mut self.gate))?
+        {
             if receiving && !self.receiver.active() {
                 // Refresh the offer immediately for a change of direction.
                 // Re-entry still requires genuine inward pointer movement.
-                self.next_tick = Instant::now();
+                self.returned();
             }
             client::reply(&self.paths, index, dual, Packet { body, ..packet })?;
         }
@@ -464,6 +519,7 @@ unsafe extern "C" fn on_input(_: Handle, kind: u32, event: Handle, data: Handle)
     let sender = &mut *data.cast::<Endpoint>();
     if kind == 0xffff_fffe || kind == 0xffff_ffff {
         sender.cancel("event tap disabled");
+        sender.gate.buttons = mac::hardware_buttons();
         for tap in sender.taps {
             if !tap.is_null() {
                 mac::CGEventTapEnable(tap, true);
@@ -473,6 +529,7 @@ unsafe extern "C" fn on_input(_: Handle, kind: u32, event: Handle, data: Handle)
         && !mac::ours(event)
         && (sender.cursor.is_some()
             || kind == u32::from(MOVE)
+            || (sender.symmetric && (Input::is_button(kind as u8) || Input::is_drag(kind as u8)))
             || (sender.receiver.active() && kind == u32::from(KEY_DOWN)))
     {
         if mac::stopping() {
@@ -586,9 +643,20 @@ pub fn run(paths: Vec<UdpSocket>, ready: Packet, end: u64, options: Options) -> 
     run_loop(sender)
 }
 
-pub fn symmetric(paths: Vec<UdpSocket>, edge: Edge, options: Options) -> io::Result<()> {
-    eprintln!("run: local edge {edge:?}, waiting for opposite peer");
-    run_loop(Endpoint::idle(paths, Screen::main()?, Some(edge), options)?)
+pub fn symmetric(
+    paths: Vec<UdpSocket>,
+    edge: Edge,
+    settings: Settings,
+    options: Options,
+) -> io::Result<()> {
+    eprintln!(
+        "run: local edge {edge:?}, push={} px dwell={} ms, waiting for opposite peer",
+        settings.push,
+        settings.dwell.as_millis()
+    );
+    let mut endpoint = Endpoint::idle(paths, Screen::main()?, Some(edge), options)?;
+    endpoint.gate.settings = settings;
+    run_loop(endpoint)
 }
 
 fn run_loop(mut sender: Endpoint) -> io::Result<()> {
@@ -649,6 +717,9 @@ fn run_loop(mut sender: Endpoint) -> io::Result<()> {
             if !tap.is_null() {
                 mac::CGEventTapEnable(tap, true);
             }
+        }
+        if sender.symmetric {
+            sender.gate.buttons = mac::hardware_buttons();
         }
         while !mac::stopping() {
             let timeout = sender.deadline();

@@ -24,6 +24,14 @@ impl InputCounts {
         }
     }
 
+    pub fn moves(&self) -> u64 {
+        self.events[MOVE as usize]
+    }
+
+    pub fn only_moves(&self) -> bool {
+        self.events.iter().sum::<u64>() == self.moves()
+    }
+
     pub fn report(&self, label: &str) {
         let count = |kind: u8| self.events[kind as usize];
         eprintln!(
