@@ -4,7 +4,11 @@ use crate::wifi::Options;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 
+#[cfg(not(test))]
 const PORT: u16 = 48724;
+// Synthetic two-Mac tests can never send to a live desktop endpoint.
+#[cfg(test)]
+const PORT: u16 = 48725;
 
 // links::list puts active wired interfaces first. Keep at most one socket
 // per wireless kind, even when both IPv4 and IPv6 match the router.

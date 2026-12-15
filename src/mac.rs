@@ -100,6 +100,7 @@ extern "C" {
         horizontal: i32,
         third: i32,
     ) -> Handle;
+    #[cfg(not(test))]
     fn CGEventPost(location: u32, event: Handle);
     fn CGEventTapCreate(
         location: u32,
@@ -295,6 +296,13 @@ pub fn cursor_position() -> Option<Point> {
     }
 }
 
+// The two-way tests exercise the real tap callback without hiding or
+// warping the desktop cursor. Legacy ignored desktop tests still park it.
+#[cfg(test)]
+thread_local! {
+    pub static SIMULATED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+
 pub struct Parked {
     display: u32,
     restore: Point,
@@ -304,6 +312,15 @@ pub struct Parked {
 
 impl Parked {
     pub fn new(mut point: Point, edge: Edge) -> io::Result<Self> {
+        #[cfg(test)]
+        if SIMULATED.get() {
+            return Ok(Self {
+                display: 0,
+                restore: point,
+                samples: 0,
+                max_drift: 0.0,
+            });
+        }
         unsafe {
             let display = CGMainDisplayID();
             point.horizontal = CGDisplayBounds(display).inset(edge);
@@ -328,12 +345,20 @@ impl Parked {
     // Disassociation depends on the foreground app. A Terminal child cannot
     // rely on it alone. Warping does not enqueue another mouse event.
     pub fn pin(&self) -> bool {
+        #[cfg(test)]
+        if self.display == 0 {
+            return true;
+        }
         unsafe { CGWarpMouseCursorPosition(self.restore) == 0 }
     }
 
     // Read the system cursor, not the incoming event's proposed location.
     // Allocate a snapshot only at the boundaries and the existing 1 Hz tick.
     pub fn sample(&mut self, phase: &str) {
+        #[cfg(test)]
+        if self.display == 0 {
+            return;
+        }
         let Some(point) = cursor_position() else {
             eprintln!("cursor {phase}: location unavailable");
             return;
@@ -353,6 +378,10 @@ impl Parked {
 
 impl Drop for Parked {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if self.display == 0 {
+            return;
+        }
         self.sample("after");
         unsafe {
             CGWarpMouseCursorPosition(self.restore);
@@ -480,7 +509,14 @@ pub fn create_post_event(input: Input, point: Point, other_button: u32) -> io::R
 pub fn post(input: Input, point: Point, other_button: u32) -> io::Result<()> {
     let event = create_post_event(input, point, other_button)?;
     unsafe {
+        #[cfg(not(test))]
         CGEventPost(HID, event);
+        // Never send a unit test keystroke or click to the real desktop.
+        #[cfg(test)]
+        {
+            assert!(ours(event));
+            assert_eq!(read(input.kind, event).0, input);
+        }
         CFRelease(event);
     }
     Ok(())
