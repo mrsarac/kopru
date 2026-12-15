@@ -53,3 +53,8 @@ measure_pair 17-base infra
 measure_pair 18-v6 ipv6
 measure_pair 19-v6-46 ipv6 --dscp 46
 measure_pair 20-v6-48 ipv6 --dscp 48
+measure_pair 21-both-vo both --service vo
+measure_pair 22-both-rv both --service rv
+measure_pair 23-vo-k2-2 infra --service vo --copies 2 --spacing-ms 2
+measure_pair 24-both-vo-k2-2 both --service vo --copies 2 --spacing-ms 2
+measure_pair 25-both-vo-repeat both --service vo

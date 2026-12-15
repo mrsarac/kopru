@@ -1,4 +1,5 @@
 // Per-socket experiments shared by the wireless bench and live input.
+use crate::links::Kind;
 use crate::proto::{Body, Packet};
 use crate::transport::{now, send};
 use std::collections::VecDeque;
@@ -33,11 +34,28 @@ impl Default for Options {
 }
 
 impl Options {
-    pub fn parse(&mut self, arg: &str, args: &mut impl Iterator<Item = String>) -> io::Result<()> {
-        let mut next = || args.next().ok_or_else(crate::invalid);
+    // Never discover or guess a second peer. Only the two explicitly supplied
+    // addresses of a Wi-Fi + AWDL pair share a sequence space.
+    pub fn preferred(paths: &[Kind]) -> Self {
+        match paths {
+            [Kind::Wifi, Kind::Awdl] | [Kind::Awdl, Kind::Wifi] => Self {
+                service: 4, // NET_SERVICE_TYPE_VO
+                multipath: true,
+                ..Self::default()
+            },
+            [Kind::Wifi] => Self {
+                copies: 2,
+                spacing_ms: 2,
+                ..Self::default()
+            },
+            _ => Self::default(),
+        }
+    }
+
+    pub fn parse(&mut self, arg: &str, value: &str) -> io::Result<()> {
         match arg {
             "--service" => {
-                self.service = match next()?.as_str() {
+                self.service = match value {
                     "none" => 0,
                     "vo" => 4,
                     "rv" => 5,
@@ -45,7 +63,7 @@ impl Options {
                 }
             }
             "--dscp" => {
-                self.dscp = match next()?.as_str() {
+                self.dscp = match value {
                     "0" => 0,
                     "46" => 46,
                     "48" => 48,
@@ -53,34 +71,33 @@ impl Options {
                 }
             }
             "--qos" => {
-                self.interactive = match next()?.as_str() {
+                self.interactive = match value {
                     "interactive" => true,
                     "default" => false,
                     _ => return Err(crate::invalid()),
                 }
             }
             "--copies" => {
-                self.copies = next()?
+                self.copies = value
                     .parse()
                     .ok()
                     .filter(|v| (1..=3).contains(v))
                     .ok_or_else(crate::invalid)?
             }
             "--spacing-ms" => {
-                self.spacing_ms = next()?
+                self.spacing_ms = value
                     .parse()
                     .ok()
                     .filter(|v| *v <= 2)
                     .ok_or_else(crate::invalid)?
             }
             "--warm-hz" => {
-                self.warm_hz = next()?
+                self.warm_hz = value
                     .parse()
                     .ok()
                     .filter(|v| *v == 0 || (100..=200).contains(v))
                     .ok_or_else(crate::invalid)?
             }
-            "--multipath" => self.multipath = true,
             _ => return Err(crate::invalid()),
         }
         Ok(())
@@ -301,6 +318,33 @@ mod tests {
     }
 
     #[test]
+    fn wireless_defaults_require_explicit_paths_and_allow_overrides() {
+        let mut single = Options::preferred(&[Kind::Wifi]);
+        assert_eq!(
+            (single.copies, single.spacing_ms, single.multipath),
+            (2, 2, false)
+        );
+        single.parse("--copies", "1").unwrap();
+        assert_eq!(single.copies, 1);
+        let mut pair = Options::preferred(&[Kind::Awdl, Kind::Wifi]);
+        assert_eq!(
+            (pair.service, pair.multipath, pair.warm_hz, pair.copies),
+            (4, true, 0, 1)
+        );
+        pair.parse("--service", "none").unwrap();
+        assert_eq!(pair.service, 0);
+        assert_eq!(
+            Options::preferred(&[Kind::Wifi, Kind::Wifi]),
+            Options::default()
+        );
+        assert_eq!(
+            Options::preferred(&[Kind::UsbNcm, Kind::Wifi]),
+            Options::default()
+        );
+        assert_eq!(Options::preferred(&[Kind::Awdl]), Options::default());
+    }
+
+    #[test]
     fn bounds_experimental_settings() {
         for (flag, value) in [
             ("--copies", "0"),
@@ -311,9 +355,7 @@ mod tests {
             ("--warm-hz", "201"),
             ("--qos", "unknown"),
         ] {
-            assert!(Options::default()
-                .parse(flag, &mut std::iter::once(value.to_owned()))
-                .is_err());
+            assert!(Options::default().parse(flag, value).is_err());
         }
     }
 }

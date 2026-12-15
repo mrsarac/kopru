@@ -1,7 +1,7 @@
 // Both endpoints generate the same paced train. The receiver records the
 // first copy of each sequence, independently of whether its reply gets lost.
 use crate::bench::{report, Clock, SAMPLES};
-use crate::links::{self, Kind};
+use crate::links::{Kind, Link};
 use crate::proto::{Body, Packet};
 use crate::transport::{bind, descriptor, nonce, now, receive, send, wait};
 use crate::wifi::{broadcast, Options, Schedule};
@@ -86,11 +86,10 @@ fn cpu_ns() -> u64 {
     crate::transport::clock(libc::CLOCK_PROCESS_CPUTIME_ID)
 }
 
-pub fn run(peers: &[SocketAddr], opts: Options, cfg: Config) -> io::Result<()> {
+pub fn run(links: &[Link], peers: &[SocketAddr], opts: Options, cfg: Config) -> io::Result<()> {
     if cfg.timeline.is_empty() || peers.len() != 1 + usize::from(opts.multipath) {
         return Err(crate::invalid());
     }
-    let links = links::list()?;
     let mut paths = Vec::new();
     let mut labels = Vec::new();
     for peer in peers {
