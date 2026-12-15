@@ -97,6 +97,15 @@ pub enum Edge {
 }
 
 impl Edge {
+    // run uses a separate UDP port. The challenge sequence encodes
+    // orientation and the response echoes it. Entry still uses sequence 0.
+    pub fn hello_seq(self) -> u32 {
+        match self {
+            Self::Left => 1,
+            Self::Right => 2,
+        }
+    }
+
     pub fn opposite(self) -> Self {
         match self {
             Self::Left => Self::Right,

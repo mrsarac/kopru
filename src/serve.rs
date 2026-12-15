@@ -1,8 +1,10 @@
 use crate::bench::{InputCounts, Timings};
+use crate::client::{self, Receiver};
 use crate::mac::{self, Handle, Parked, Point, Screen, SecureInput};
 use crate::proto::{Body, Edge, Input, Motion, Packet, INPUTS, KEY_DOWN, MOVE, SCROLL};
 use crate::transport::{nonce, now, receive, SILENCE, TICK};
 use crate::wifi::{broadcast, Options, Schedule};
+use std::collections::VecDeque;
 use std::io;
 use std::net::UdpSocket;
 use std::os::fd::AsRawFd;
@@ -12,7 +14,16 @@ use std::time::{Duration, Instant};
 const ESCAPE_MODIFIERS: u64 = 0x1c0000;
 const KEY_K: i32 = 40;
 
-struct Sender {
+// Keep tap callbacks, ownership arbitration and UDP dispatch on one run loop.
+// A crossing waits for Enter ACK 0 before sending any user input.
+const MAX_PENDING: usize = 256;
+
+struct Endpoint {
+    symmetric: bool,
+    receiver: Receiver,
+    armed: bool,
+    ready_path: Option<(usize, Body)>,
+    pending: VecDeque<(Input, u64, u64)>,
     paths: Vec<UdpSocket>,
     schedule: Schedule,
     screen: Screen,
@@ -35,7 +46,7 @@ struct Sender {
     timings: Timings,
 }
 
-impl Sender {
+impl Endpoint {
     fn new(
         paths: Vec<UdpSocket>,
         screen: Screen,
@@ -43,30 +54,51 @@ impl Sender {
         end: u64,
         options: Options,
     ) -> io::Result<Self> {
-        let mut sender = Self {
+        let mut sender = Self::idle(paths, screen, None, options)?;
+        sender.hello = ready.token;
+        sender.reply(ready, end);
+        Ok(sender)
+    }
+
+    fn idle(
+        paths: Vec<UdpSocket>,
+        screen: Screen,
+        edge: Option<Edge>,
+        options: Options,
+    ) -> io::Result<Self> {
+        let symmetric = edge.is_some();
+        let edge = edge.unwrap_or(Edge::Left);
+        Ok(Self {
+            symmetric,
+            receiver: Receiver::new(edge),
+            armed: true,
+            pending: VecDeque::with_capacity(MAX_PENDING),
+            ready_path: None,
             paths,
             schedule: Schedule::new(options),
             screen,
-            edge: Edge::Left,
+            edge,
             taps: [null_mut(); 2],
             secure: SecureInput::default(),
             cursor: None,
             captured: InputCounts::default(),
             sent: InputCounts::default(),
             last: Instant::now(),
-            next_tick: Instant::now() + TICK,
+            next_tick: if symmetric {
+                Instant::now()
+            } else {
+                Instant::now() + TICK
+            },
             token: 0,
             seq: 0,
             remote_size: (0, 0),
             motion: Motion::default(),
             last_ack: None,
-            hello: ready.token,
+            hello: 0,
             arm_at: Instant::now(),
             timebase: mac::Timebase::system()?,
             timings: Timings::new(),
-        };
-        sender.reply(ready, end);
-        Ok(sender)
+        })
     }
 
     fn transmit(&mut self, body: Body, stamp: u64) -> io::Result<()> {
@@ -91,6 +123,9 @@ impl Sender {
         let silence = self.last.elapsed();
         if let Some(cursor) = self.cursor.take() {
             drop(cursor);
+            if self.symmetric {
+                self.armed = false;
+            }
             let _ = self.transmit(Body::Leave, 0);
             eprintln!(
                 "local: {reason} (last reply {:.3} ms ago)",
@@ -100,44 +135,74 @@ impl Sender {
             self.sent.report("sent");
             self.timings.finish();
         }
+        self.pending.clear();
+        self.ready_path = None;
         self.schedule.stop();
         self.token = 0;
         self.hello = 0;
     }
 
+    fn cancel(&mut self, reason: &str) {
+        self.release(reason);
+        if self.receiver.active() {
+            eprintln!("local: {reason} (stopped receiving)");
+            self.armed = false;
+        }
+        self.receiver.cancel(&self.paths, self.paths.len() == 2);
+    }
+
+    fn forward(&mut self, input: Input, stamp: u64, tap: u64) -> io::Result<()> {
+        if input.is_motion() {
+            self.motion
+                .advance(self.remote_size, input, self.edge.opposite());
+        }
+        let body = Body::Input(input, self.motion);
+        if !input.is_motion() {
+            self.motion.critical = self.seq;
+        }
+        self.timings.sending(self.seq, tap, now());
+        self.transmit(body, stamp)?;
+        self.sent.record(input);
+        Ok(())
+    }
+
     fn handle(&mut self, input: Input, point: Point, stamp: u64, tap: u64) -> bool {
+        if self.receiver.active() {
+            // The receiving Mac keeps its physical keyboard, including escape.
+            if escape(input) {
+                self.cancel("escape");
+                return true;
+            }
+            return false;
+        }
         if self.cursor.is_some() {
-            // This event belongs to the remote crossing even if it ends it.
-            // Never replay it into the foreground app on a failed send.
             self.captured.record(input);
             if escape(input) {
-                self.release("escape");
+                self.cancel("escape");
             } else if self.last.elapsed() >= SILENCE || self.secure.enabled() {
-                self.release("watchdog or Secure Input");
+                self.cancel("watchdog or Secure Input");
             } else {
-                if input.is_motion() {
-                    self.motion
-                        .advance(self.remote_size, input, self.edge.opposite());
-                }
-                let body = Body::Input(input, self.motion);
-                if !input.is_motion() {
-                    self.motion.critical = self.seq;
-                }
-                self.timings.sending(self.seq, tap, now());
-                if self.transmit(body, stamp).is_err() {
-                    self.release("send failed");
-                } else {
-                    self.sent.record(input);
-                    // Send the destination before a potentially blocking warp.
-                    if input.is_motion() && self.cursor.as_ref().is_some_and(|cursor| !cursor.pin())
-                    {
-                        self.release("cannot hold cursor");
+                if self.symmetric && self.last_ack.is_none() {
+                    if self.pending.len() == MAX_PENDING {
+                        self.cancel("entry queue full");
+                    } else {
+                        self.pending.push_back((input, stamp, tap));
                     }
+                } else if self.forward(input, stamp, tap).is_err() {
+                    self.cancel("send failed");
+                }
+                // Warp only after the send. This call can block in WindowServer.
+                if input.is_motion() && self.cursor.as_ref().is_some_and(|cursor| !cursor.pin()) {
+                    self.cancel("cannot hold cursor");
                 }
             }
             return true;
         }
 
+        if !self.armed {
+            self.armed = self.screen.rearmed(point, input, self.edge);
+            return false;
+        }
         let Some(row) = self.screen.entry(point, input, self.edge) else {
             return false;
         };
@@ -153,6 +218,9 @@ impl Sender {
             return false;
         };
         self.cursor = Some(cursor);
+        if self.symmetric {
+            self.last = Instant::now();
+        }
         self.captured = InputCounts::default();
         self.sent = InputCounts::default();
         self.motion = Motion::arrival(self.remote_size, row, self.edge.opposite());
@@ -196,7 +264,17 @@ impl Sender {
                     && self.last_ack.is_none_or(|last| packet.seq > last) =>
             {
                 self.last = Instant::now();
+                let granted = self.symmetric && self.last_ack.is_none();
                 self.last_ack = Some(packet.seq);
+                if granted {
+                    self.receiver.cancel(&self.paths, self.paths.len() == 2);
+                    while let Some((input, stamp, tap)) = self.pending.pop_front() {
+                        if self.forward(input, stamp, tap).is_err() {
+                            self.cancel("send failed after grant");
+                            return;
+                        }
+                    }
+                }
                 if posted != 0 && packet.stamp != 0 && received != 0 {
                     let stamp = self.timebase.event_ns(packet.stamp, end);
                     self.timings.ack(packet.seq, stamp, received, posted, end);
@@ -206,29 +284,147 @@ impl Sender {
         }
     }
 
+    fn dispatch(&mut self, index: usize, packet: Packet, end: u64) -> io::Result<()> {
+        if !self.symmetric {
+            self.reply(packet, end);
+            return Ok(());
+        }
+        let dual = self.paths.len() == 2;
+        self.expire_receiver(Instant::now());
+        if self.secure.enabled() {
+            self.cancel("Secure Input");
+            return Ok(());
+        }
+        match packet.body {
+            Body::Pong { .. } => return Ok(()),
+            Body::Ping => {
+                return client::reply(
+                    &self.paths,
+                    index,
+                    dual,
+                    Packet {
+                        body: Body::Pong {
+                            received: end,
+                            sent: now(),
+                        },
+                        ..packet
+                    },
+                );
+            }
+            Body::Ready { .. } => {
+                if self.receiver.active()
+                    || self.cursor.is_some()
+                    || packet.token != self.hello
+                    || packet.seq != self.edge.hello_seq()
+                {
+                    return Ok(());
+                }
+                // A pair must answer this challenge with one session cookie
+                // and display size on two distinct explicit sockets.
+                if dual {
+                    match self.ready_path {
+                        None => {
+                            self.ready_path = Some((index, packet.body));
+                            return Ok(());
+                        }
+                        Some((first, _)) if first == index => return Ok(()),
+                        Some((_, body)) if body != packet.body => {
+                            self.release("different offers on the two paths");
+                            return Err(io::Error::other("wireless peers disagree on session"));
+                        }
+                        _ => {}
+                    }
+                }
+                let starting = self.token == 0;
+                self.reply(packet, end);
+                if starting && self.token != 0 {
+                    eprintln!("ready: {:?} edge, {} path(s)", self.edge, self.paths.len());
+                }
+                return Ok(());
+            }
+            Body::Ack { .. } | Body::Back => {
+                self.reply(packet, end);
+                return Ok(());
+            }
+            Body::Hello
+                if self.cursor.is_some()
+                    || self.receiver.active()
+                    || packet.seq != self.edge.opposite().hello_seq() =>
+            {
+                return Ok(())
+            }
+            _ => {}
+        }
+        // Both Macs can ask at once. The Mac with a right edge (the mini)
+        // wins a tie between pending requests. A granted crossing always wins.
+        // Never yield to an unrecognized cookie, even during arbitration.
+        let entering = self.receiver.can_enter(0, packet);
+        if self.cursor.is_some() {
+            if entering && self.last_ack.is_none() && self.edge == Edge::Left {
+                self.release("simultaneous entry, yielding to right edge");
+            } else {
+                return client::reply(
+                    &self.paths,
+                    index,
+                    dual,
+                    Packet {
+                        body: Body::Back,
+                        ..packet
+                    },
+                );
+            }
+        }
+        if entering {
+            self.release("receiving");
+            self.armed = false;
+        }
+        // In run mode only one logical peer can own the session. Both
+        // connected paths use the same receiver and deduplication state.
+        if let Some(body) = self.receiver.handle(0, packet, self.screen, end)? {
+            client::reply(&self.paths, index, dual, Packet { body, ..packet })?;
+        }
+        Ok(())
+    }
+
+    fn expire_receiver(&mut self, time: Instant) {
+        if self.receiver.deadline().is_some_and(|limit| time >= limit) {
+            self.cancel("two seconds without input or heartbeat");
+        }
+    }
+
     fn deadline(&mut self) -> Duration {
         let time = Instant::now();
+        self.expire_receiver(time);
         if self.token != 0 && time.duration_since(self.last) >= SILENCE {
             self.release("two seconds without a reply");
         }
         if time >= self.next_tick {
             self.next_tick = time + TICK;
             if self.secure.enabled() {
-                self.release("Secure Input");
+                self.cancel("Secure Input");
+            } else if self.receiver.active() {
+                // Inbound control is refreshed exclusively by peer input and beats.
             } else if let Some(cursor) = &mut self.cursor {
                 cursor.sample("during");
                 if !cursor.pin() {
                     self.release("cannot hold cursor");
-                } else if self.transmit(Body::Beat(self.motion), 0).is_err() {
+                } else if (!self.symmetric || self.last_ack.is_some())
+                    && self.transmit(Body::Beat(self.motion), 0).is_err()
+                {
                     self.release("heartbeat failed");
                 }
             } else {
                 self.hello = nonce();
+                self.ready_path = None;
                 let _ = broadcast(
                     &self.paths,
                     Packet {
                         token: self.hello,
-                        seq: 0,
+                        seq: if self.symmetric {
+                            self.edge.hello_seq()
+                        } else {
+                            0
+                        },
                         stamp: now(),
                         body: Body::Hello,
                     },
@@ -240,6 +436,10 @@ impl Sender {
         } else {
             self.next_tick.min(self.last + SILENCE)
         };
+        let deadline = self
+            .receiver
+            .deadline()
+            .map_or(deadline, |limit| limit.min(deadline));
         self.schedule
             .service(&self.paths, deadline)
             .saturating_duration_since(Instant::now())
@@ -253,15 +453,20 @@ fn escape(input: Input) -> bool {
 }
 
 unsafe extern "C" fn on_input(_: Handle, kind: u32, event: Handle, data: Handle) -> Handle {
-    let sender = &mut *data.cast::<Sender>();
+    let sender = &mut *data.cast::<Endpoint>();
     if kind == 0xffff_fffe || kind == 0xffff_ffff {
-        sender.release("event tap disabled");
+        sender.cancel("event tap disabled");
         for tap in sender.taps {
             if !tap.is_null() {
                 mac::CGEventTapEnable(tap, true);
             }
         }
-    } else if !event.is_null() && (sender.cursor.is_some() || kind == u32::from(MOVE)) {
+    } else if !event.is_null()
+        && !mac::ours(event)
+        && (sender.cursor.is_some()
+            || kind == u32::from(MOVE)
+            || (sender.receiver.active() && kind == u32::from(KEY_DOWN)))
+    {
         if mac::stopping() {
             return if sender.cursor.is_some() {
                 null_mut()
@@ -309,17 +514,22 @@ extern "C" {
 }
 
 unsafe extern "C" fn on_reply(fd: Handle, _: usize, data: Handle) {
-    let sender = &mut *data.cast::<Sender>();
+    let sender = &mut *data.cast::<Endpoint>();
     let native = CFFileDescriptorGetNativeDescriptor(fd);
-    if let Some(socket) = sender
+    if let Some(index) = sender
         .paths
         .iter()
-        .find(|socket| socket.as_raw_fd() == native)
+        .position(|socket| socket.as_raw_fd() == native)
     {
-        match receive(socket) {
-            Ok(Some((packet, end))) => sender.reply(packet, end),
+        match receive(&sender.paths[index]) {
+            Ok(Some((packet, end))) => {
+                if let Err(error) = sender.dispatch(index, packet, end) {
+                    eprintln!("peer: {error}");
+                    sender.cancel("peer I/O failed");
+                }
+            }
             Ok(None) => {}
-            Err(_) if sender.paths.len() == 1 => sender.release("socket error"),
+            Err(_) if sender.paths.len() == 1 => sender.cancel("socket error"),
             Err(_) => {} // The other path can still ACK. The watchdog bounds silence.
         }
     }
@@ -358,13 +568,22 @@ unsafe fn add_source(source: Handle) -> io::Result<()> {
 }
 
 pub fn run(paths: Vec<UdpSocket>, ready: Packet, end: u64, options: Options) -> io::Result<()> {
-    let mut sender = Sender::new(paths, Screen::main()?, ready, end, options)?;
+    let mut sender = Endpoint::new(paths, Screen::main()?, ready, end, options)?;
     // Keep the normal taps and idle handshakes running during the CPU
     // measurement, but leave accidental edge crossings local.
     if std::env::var("KOPRU_BENCH_IDLE").as_deref() == Ok("1") {
         sender.arm_at += Duration::from_secs(315);
         eprintln!("idle measurement: edge entry starts in 315 seconds");
     }
+    run_loop(sender)
+}
+
+pub fn symmetric(paths: Vec<UdpSocket>, edge: Edge, options: Options) -> io::Result<()> {
+    eprintln!("run: local edge {edge:?}, waiting for opposite peer");
+    run_loop(Endpoint::idle(paths, Screen::main()?, Some(edge), options)?)
+}
+
+fn run_loop(mut sender: Endpoint) -> io::Result<()> {
     let data = (&raw mut sender).cast();
     let context = DescriptorContext {
         version: 0,
@@ -430,7 +649,7 @@ pub fn run(paths: Vec<UdpSocket>, ready: Packet, end: u64, options: Options) -> 
                 break;
             }
         }
-        sender.release("shutdown");
+        sender.cancel("shutdown");
     }
     Ok(())
 }
@@ -457,7 +676,7 @@ mod tests {
     fn silence_disarms_capture_and_old_replies_cannot_rearm_it() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let ready = ready();
-        let mut sender = Sender::new(
+        let mut sender = Endpoint::new(
             vec![socket],
             Screen::default(),
             ready,
@@ -495,7 +714,7 @@ mod tests {
         }
     }
 
-    fn dispatch(sender: &mut Sender, input: Input) -> bool {
+    fn dispatch(sender: &mut Endpoint, input: Input) -> bool {
         extern "C" {
             fn CGEventSetTimestamp(event: Handle, stamp: u64);
         }
@@ -540,7 +759,7 @@ mod tests {
         mac::interactive()?;
         let (ready, end) = transport::request(&socket, nonce(), 0, Body::Hello)?;
         let _restore = Restore(mac::cursor_position().unwrap());
-        let mut sender = Sender::new(
+        let mut sender = Endpoint::new(
             vec![socket],
             Screen::main()?,
             ready,
@@ -602,7 +821,7 @@ mod tests {
         socket.connect(peer.local_addr()?)?;
         peer.connect(socket.local_addr()?)?;
         peer.set_read_timeout(Some(TICK))?;
-        let mut sender = Sender::new(
+        let mut sender = Endpoint::new(
             vec![socket],
             Screen::main()?,
             ready(),
