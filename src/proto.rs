@@ -129,6 +129,8 @@ impl Edge {
 // cause drift, even if the missing move reached a display boundary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Motion {
+    // Nonzero only for run. Coordinates refer to this destination snapshot.
+    pub epoch: u64,
     pub x: u16,
     pub y: u16,
     // Sequence of the last non-motion input that must already be applied.
@@ -144,6 +146,7 @@ impl Motion {
             },
             y: ((u32::from(height - 1) * u32::from(row) + 32767) / 65535) as u16,
             critical: 0,
+            epoch: 0,
         }
     }
 
@@ -179,6 +182,12 @@ pub enum Body {
         received: u64,
     },
     Back,
+    BackAt {
+        row: u16,
+        epoch: u64,
+    },
+    Displays,
+    DisplayAck,
     Input(Input, Motion),
 }
 
@@ -216,6 +225,9 @@ impl Packet {
             Body::Leave => (38, 0, 0),
             Body::Ack { posted, received } => (39, posted, received),
             Body::Back => (40, 0, 0),
+            Body::BackAt { row, epoch } => (41, u64::from(row), epoch),
+            Body::Displays => (42, 0, 0),
+            Body::DisplayAck => (43, 0, 0),
             Body::Input(input, _) => {
                 let values = (input.first as u64) << 32 | u64::from(input.second as u32);
                 (input.kind, values, input.flags)
@@ -237,11 +249,12 @@ impl Packet {
         let first = u64::from_be_bytes(bytes[24..32].try_into().ok()?);
         let second = u64::from_be_bytes(bytes[32..40].try_into().ok()?);
         let motion = Motion {
+            epoch: 0,
             x: u16::from_be_bytes(bytes[40..42].try_into().ok()?),
             y: u16::from_be_bytes(bytes[42..44].try_into().ok()?),
             critical: u32::from_be_bytes(bytes[44..48].try_into().ok()?),
         };
-        if token == 0 || (matches!(bytes[3], 32..=36 | 38..=40) && motion != Motion::default()) {
+        if token == 0 || (matches!(bytes[3], 32..=36 | 38..=43) && motion != Motion::default()) {
             return None;
         }
         let body = match (bytes[3], first, second) {
@@ -267,6 +280,12 @@ impl Packet {
                 Body::Ack { posted, received }
             }
             (40, 0, 0) => Body::Back,
+            (41, row, epoch) if epoch != 0 => Body::BackAt {
+                row: row.try_into().ok()?,
+                epoch,
+            },
+            (42, 0, 0) => Body::Displays,
+            (43, 0, 0) => Body::DisplayAck,
             (kind, values, flags) => {
                 let input = Input {
                     kind,
@@ -311,6 +330,7 @@ mod tests {
                     x: 55,
                     y: 40,
                     critical: 10,
+                    epoch: 0,
                 },
             )
         };
@@ -331,9 +351,13 @@ mod tests {
                 x: 30,
                 y: 25,
                 critical: 17,
+                epoch: 0,
             }),
             Body::Leave,
             Body::Back,
+            Body::BackAt { row: 42, epoch: 1 },
+            Body::Displays,
+            Body::DisplayAck,
             Body::Ack {
                 posted: 300,
                 received: 200,
