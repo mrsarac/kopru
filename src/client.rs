@@ -37,9 +37,19 @@ impl Control {
         }
     }
 
-    fn inject(&mut self, input: Input, screen: Screen, received: u64) -> io::Result<Body> {
-        if input.is_motion() && screen.motion(&mut self.point, input) {
-            eprintln!("return: right edge");
+    fn inject(
+        &mut self,
+        input: Input,
+        screen: Screen,
+        received: u64,
+        edge: Edge,
+    ) -> io::Result<Body> {
+        if input.is_motion() && screen.motion(&mut self.point, input, edge) {
+            let side = match edge {
+                Edge::Left => "left",
+                Edge::Right => "right",
+            };
+            eprintln!("return: {side} edge");
             return Ok(Body::Back);
         }
         mac::post(input, self.point, self.other_button)?;
@@ -155,15 +165,57 @@ impl Drop for Control {
     }
 }
 
-#[derive(Default)]
-struct Receiver {
+pub(crate) struct Receiver {
+    edge: Edge,
     active: Option<Control>,
     offer: Option<(usize, u64, Instant)>,
     secure: SecureInput,
 }
 
+impl Default for Receiver {
+    fn default() -> Self {
+        Self::new(Edge::Right)
+    }
+}
+
 impl Receiver {
-    fn cancel(&mut self, sockets: &[UdpSocket], multipath: bool) {
+    pub fn new(edge: Edge) -> Self {
+        Self {
+            edge,
+            active: None,
+            offer: None,
+            secure: SecureInput::default(),
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn can_enter(&self, index: usize, packet: Packet) -> bool {
+        packet.seq == 0
+            && matches!(packet.body, Body::Enter(_))
+            && !self.active()
+            && self.offer.is_some_and(|(path, cookie, offered)| {
+                index == path && packet.token == cookie && offered.elapsed() < SILENCE
+            })
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.active.as_ref().map(|control| control.last + SILENCE)
+    }
+
+    #[cfg(test)]
+    pub fn posted(&self) -> &InputCounts {
+        &self.active.as_ref().expect("active crossing").posted
+    }
+
+    #[cfg(test)]
+    pub fn expire(&mut self) {
+        self.active.as_mut().expect("active crossing").last = Instant::now() - SILENCE;
+    }
+
+    pub fn cancel(&mut self, sockets: &[UdpSocket], multipath: bool) {
         self.offer = None;
         if let Some(control) = self.active.take() {
             let packet = Packet {
@@ -176,7 +228,7 @@ impl Receiver {
         }
     }
 
-    fn handle(
+    pub fn handle(
         &mut self,
         index: usize,
         packet: Packet,
@@ -208,14 +260,9 @@ impl Receiver {
             }));
         }
         if let Body::Enter(row) = packet.body {
-            if packet.seq == 0
-                && self.active.is_none()
-                && self.offer.is_some_and(|(path, cookie, offered)| {
-                    index == path && packet.token == cookie && offered.elapsed() < SILENCE
-                })
-            {
+            if self.can_enter(index, packet) {
                 self.offer = None;
-                let point = screen.arrival(row);
+                let point = screen.arrival(row, self.edge);
                 mac::post(
                     Input {
                         kind: MOVE,
@@ -230,7 +277,7 @@ impl Receiver {
                     index,
                     packet.token,
                     point,
-                    Motion::arrival((width, height), row),
+                    Motion::arrival((width, height), row, self.edge),
                 ));
                 eprintln!("entry: posted");
                 return Ok(Some(Body::Ack {
@@ -255,6 +302,9 @@ impl Receiver {
             return Ok(Some(Body::Back));
         }
         let Ok(actions) = control.apply(packet, (width, height)) else {
+            // A matching Leave or critical sequence gap ends the session.
+            // Dropping Control releases held input before the Back reply.
+            self.active = None;
             return Ok(Some(Body::Back));
         };
         let mut reply = Body::Ack {
@@ -262,16 +312,17 @@ impl Receiver {
             received,
         };
         for action in actions.into_iter().flatten() {
-            reply = control.inject(action, screen, received)?;
+            reply = control.inject(action, screen, received, self.edge)?;
             if reply == Body::Back {
-                break;
+                self.active = None;
+                return Ok(Some(Body::Back));
             }
         }
         Ok(Some(reply))
     }
 }
 
-fn reply(paths: &[UdpSocket], index: usize, multipath: bool, packet: Packet) -> io::Result<()> {
+pub fn reply(paths: &[UdpSocket], index: usize, multipath: bool, packet: Packet) -> io::Result<()> {
     if !multipath {
         return send(&paths[index], packet);
     }
@@ -293,16 +344,15 @@ pub fn run(sockets: Vec<UdpSocket>, bench_only: bool, multipath: bool) -> io::Re
     let mut fds: Vec<_> = sockets.iter().map(descriptor).collect();
     let mut last_ping = vec![(0, 0u32); sockets.len()];
     while !mac::stopping() {
-        let timeout = receiver.active.as_ref().map_or(TICK, |control| {
-            TICK.min(SILENCE.saturating_sub(control.last.elapsed()))
+        let timeout = receiver.deadline().map_or(TICK, |deadline| {
+            TICK.min(deadline.saturating_duration_since(Instant::now()))
         });
         wait(&mut fds, timeout)?;
         let blocked = !bench_only && receiver.secure.enabled();
         if blocked
             || receiver
-                .active
-                .as_ref()
-                .is_some_and(|control| control.last.elapsed() >= SILENCE)
+                .deadline()
+                .is_some_and(|deadline| Instant::now() >= deadline)
         {
             receiver.cancel(&sockets, multipath);
         }
@@ -340,14 +390,6 @@ pub fn run(sockets: Vec<UdpSocket>, bench_only: bool, multipath: bool) -> io::Re
                 let Some(response) = receiver.handle(path, packet, display, received)? else {
                     continue;
                 };
-                if response == Body::Back
-                    && receiver
-                        .active
-                        .as_ref()
-                        .is_some_and(|control| control.matches(path, packet))
-                {
-                    receiver.active = None;
-                }
                 response
             } else {
                 continue;
@@ -466,9 +508,63 @@ mod tests {
     }
 
     #[test]
+    fn only_a_current_leave_or_gap_ends_control() {
+        let screen = Screen::test(100, 100);
+        let motion = Motion::arrival(screen.dimensions(), 0, Edge::Left);
+        let leave = Packet {
+            token: 123,
+            seq: 4,
+            stamp: 0,
+            body: Body::Leave,
+        };
+        for body in [
+            Body::Leave,
+            Body::Beat(Motion {
+                critical: 2,
+                ..motion
+            }),
+        ] {
+            let mut receiver = Receiver::new(Edge::Left);
+            receiver.active = Some(Control::new(
+                0,
+                leave.token,
+                screen.arrival(0, Edge::Left),
+                motion,
+            ));
+            let deadline = receiver.deadline();
+            for (path, packet) in [
+                (1, leave),
+                (
+                    0,
+                    Packet {
+                        token: 100,
+                        ..leave
+                    },
+                ),
+            ] {
+                assert_eq!(
+                    receiver.handle(path, packet, screen, 0).unwrap(),
+                    Some(Body::Back)
+                );
+                assert_eq!(receiver.deadline(), deadline);
+                assert!(receiver.active());
+            }
+            assert_eq!(
+                receiver
+                    .handle(0, Packet { body, ..leave }, screen, 0)
+                    .unwrap(),
+                Some(Body::Back)
+            );
+            assert!(!receiver.active());
+            assert_eq!(receiver.deadline(), None);
+        }
+    }
+
+    #[test]
     fn loss_at_a_boundary_recovers_before_click_and_missing_release_cancels() {
         let size = (100, 100);
-        let mut target = Motion::arrival(size, 0);
+        let mut target = Motion::arrival(size, 0, Edge::Right);
+        let start = i32::from(target.x);
         let mut control = Control::new(0, 123, Point::default(), target);
         let lost = Input {
             kind: MOVE,
@@ -476,8 +572,8 @@ mod tests {
             second: 3,
             flags: 0,
         };
-        target.advance(size, lost);
-        target.advance(size, Input { first: 7, ..lost });
+        target.advance(size, lost, Edge::Right);
+        target.advance(size, Input { first: 7, ..lost }, Edge::Right);
         assert_eq!(target.x, 7);
         let down = Input {
             kind: LEFT_DOWN,
@@ -494,11 +590,11 @@ mod tests {
         let [Some(recovery), Some(click)] = control.apply(packet, size).unwrap() else {
             panic!("missed recovery")
         };
-        assert_eq!((recovery.first, recovery.second), (-85, 6));
+        assert_eq!((recovery.first, recovery.second), (7 - start, 6));
         assert_eq!(click, down);
         control.held_buttons[0] = true;
         target.critical = 3;
-        target.advance(size, Input { first: 1, ..lost });
+        target.advance(size, Input { first: 1, ..lost }, Edge::Right);
         let beat = Packet {
             seq: 5,
             body: Body::Beat(target),

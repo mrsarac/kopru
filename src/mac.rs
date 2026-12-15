@@ -31,6 +31,8 @@ const REPEAT: u32 = 8;
 const KEYCODE: u32 = 9;
 const LINE_VERTICAL: u32 = 11;
 const LINE_HORIZONTAL: u32 = 12;
+const SOURCE_USER_DATA: u32 = 42;
+const POST_TAG: u64 = u64::from_be_bytes(*b"kopruS2a");
 const CONTINUOUS: u32 = 88;
 const PIXEL_VERTICAL: u32 = 96;
 const PIXEL_HORIZONTAL: u32 = 97;
@@ -202,6 +204,17 @@ impl SecureInput {
 }
 
 impl Screen {
+    const INSET: f64 = 8.0;
+
+    #[cfg(test)]
+    pub fn test(width: u16, height: u16) -> Self {
+        Self {
+            origin: Point::default(),
+            width: f64::from(width),
+            height: f64::from(height),
+        }
+    }
+
     pub fn main() -> io::Result<Self> {
         let screen = unsafe { CGDisplayBounds(CGMainDisplayID()) };
         if !(16.0..=65535.0).contains(&screen.width) || !(2.0..=65535.0).contains(&screen.height) {
@@ -210,9 +223,33 @@ impl Screen {
         Ok(screen)
     }
 
-    pub fn entry(&self, point: Point, input: Input) -> Option<u16> {
-        if input.kind != MOVE || input.first >= 0 || point.horizontal > self.origin.horizontal + 0.5
-        {
+    fn right(&self) -> f64 {
+        self.origin.horizontal + self.width - 1.0
+    }
+
+    fn inset(&self, edge: Edge) -> f64 {
+        match edge {
+            Edge::Left => self.origin.horizontal + Self::INSET,
+            Edge::Right => self.right() - Self::INSET,
+        }
+    }
+
+    // The tap excludes our posts before this check. A warp or continued
+    // outward movement immediately after returning cannot arm another entry.
+    pub fn rearmed(&self, point: Point, input: Input, edge: Edge) -> bool {
+        input.is_motion()
+            && match edge {
+                Edge::Left => input.first > 0 && point.horizontal >= self.inset(edge),
+                Edge::Right => input.first < 0 && point.horizontal <= self.inset(edge),
+            }
+    }
+
+    pub fn entry(&self, point: Point, input: Input, edge: Edge) -> Option<u16> {
+        let outward = match edge {
+            Edge::Left => input.first < 0 && point.horizontal <= self.origin.horizontal + 0.5,
+            Edge::Right => input.first > 0 && point.horizontal >= self.right() - 0.5,
+        };
+        if input.kind != MOVE || !outward {
             return None;
         }
         let fraction = (point.vertical - self.origin.vertical) / (self.height - 1.0);
@@ -223,23 +260,26 @@ impl Screen {
         (self.width as u16, self.height as u16)
     }
 
-    pub fn arrival(self, row: u16) -> Point {
-        let target = Motion::arrival(self.dimensions(), row);
+    pub fn arrival(self, row: u16, edge: Edge) -> Point {
+        let target = Motion::arrival(self.dimensions(), row, edge);
         Point {
             horizontal: self.origin.horizontal + f64::from(target.x),
             vertical: self.origin.vertical + f64::from(target.y),
         }
     }
 
-    pub fn motion(&self, point: &mut Point, input: Input) -> bool {
-        let right = self.origin.horizontal + self.width - 1.0;
+    pub fn motion(&self, point: &mut Point, input: Input, edge: Edge) -> bool {
+        let right = self.right();
         point.horizontal =
             (point.horizontal + f64::from(input.first)).clamp(self.origin.horizontal, right);
         point.vertical = (point.vertical + f64::from(input.second)).clamp(
             self.origin.vertical,
             self.origin.vertical + self.height - 1.0,
         );
-        input.first > 0 && point.horizontal >= right
+        match edge {
+            Edge::Left => input.first < 0 && point.horizontal <= self.origin.horizontal,
+            Edge::Right => input.first > 0 && point.horizontal >= right,
+        }
     }
 }
 
@@ -263,10 +303,10 @@ pub struct Parked {
 }
 
 impl Parked {
-    pub fn new(mut point: Point) -> io::Result<Self> {
+    pub fn new(mut point: Point, edge: Edge) -> io::Result<Self> {
         unsafe {
             let display = CGMainDisplayID();
-            point.horizontal = CGDisplayBounds(display).origin.horizontal + 8.0;
+            point.horizontal = CGDisplayBounds(display).inset(edge);
             point.vertical = point.vertical.round();
             if CGDisplayHideCursor(display) != 0 {
                 return Err(io::Error::other("cannot hide cursor"));
@@ -427,8 +467,18 @@ pub fn create_event(input: Input, point: Point, other_button: u32) -> io::Result
     }
 }
 
-pub fn post(input: Input, point: Point, other_button: u32) -> io::Result<()> {
+pub unsafe fn ours(event: Handle) -> bool {
+    !event.is_null() && CGEventGetIntegerValueField(event, SOURCE_USER_DATA) as u64 == POST_TAG
+}
+
+pub fn create_post_event(input: Input, point: Point, other_button: u32) -> io::Result<Handle> {
     let event = create_event(input, point, other_button)?;
+    unsafe { CGEventSetIntegerValueField(event, SOURCE_USER_DATA, POST_TAG as i64) };
+    Ok(event)
+}
+
+pub fn post(input: Input, point: Point, other_button: u32) -> io::Result<()> {
+    let event = create_post_event(input, point, other_button)?;
     unsafe {
         CGEventPost(HID, event);
         CFRelease(event);
@@ -453,6 +503,7 @@ mod tests {
             (3, -1, 0, 2, false),
             (0, 0, 0, 3, false),
             (-1, 2, 0, 0, true),
+            (3, -1, 0, 0, true),
         ] {
             let scroll = Scroll {
                 phase,
@@ -468,6 +519,7 @@ mod tests {
             .with_scroll(scroll);
             let event = create_event(input, Point::default(), 0).unwrap();
             let captured = unsafe {
+                assert!(!ours(event));
                 let result = read(SCROLL, event).0;
                 CFRelease(event);
                 result
@@ -483,14 +535,39 @@ mod tests {
                 panic!("expected scroll input");
             };
             assert_eq!(decoded, input);
-            let event = create_event(decoded, Point::default(), 0).unwrap();
+            let event = create_post_event(decoded, Point::default(), 0).unwrap();
             unsafe {
+                assert!(ours(event));
                 let field = |key| CGEventGetIntegerValueField(event, key);
                 assert_eq!(field(CONTINUOUS), i64::from(!wheel));
+                if wheel {
+                    assert_eq!(field(LINE_VERTICAL), i64::from(vertical));
+                    assert_eq!(field(LINE_HORIZONTAL), i64::from(horizontal));
+                }
                 assert_eq!(field(SCROLL_PHASE), i64::from(phase));
                 assert_eq!(field(MOMENTUM_PHASE), i64::from(momentum));
                 assert_eq!(CGEventGetFlags(event), flags);
                 CFRelease(event);
+            }
+        }
+    }
+
+    #[test]
+    fn only_posted_input_has_the_echo_tag() {
+        for kind in [MOVE, LEFT_DOWN, LEFT_DRAG, LEFT_UP, KEY_DOWN, KEY_UP, FLAGS] {
+            let input = Input {
+                kind,
+                first: if kind == FLAGS { 55 } else { 0 },
+                second: 0,
+                flags: 0,
+            };
+            let original = create_event(input, Point::default(), 0).unwrap();
+            let posted = create_post_event(input, Point::default(), 0).unwrap();
+            unsafe {
+                assert!(!ours(original));
+                assert!(ours(posted));
+                CFRelease(original);
+                CFRelease(posted);
             }
         }
     }
@@ -509,27 +586,45 @@ mod tests {
     }
 
     #[test]
-    fn edges_require_outward_motion() {
-        let screen = Screen {
-            origin: Point::default(),
-            width: 100.0,
-            height: 101.0,
-        };
-        let mut input = Input {
-            kind: MOVE,
-            first: 1,
-            second: -200,
-            flags: 0,
-        };
-        assert_eq!(screen.entry(Point::default(), input), None);
-        input.first = -1;
-        assert_eq!(screen.entry(Point::default(), input), Some(0));
-        let mut point = screen.arrival(65535);
-        assert_eq!(point.vertical, 100.0);
-        assert!(!screen.motion(&mut point, input));
-        assert_eq!(point.vertical, 0.0);
-        input.first = 100;
-        assert!(screen.motion(&mut point, input));
-        assert_eq!(point.horizontal, 99.0);
+    fn both_edges_require_outward_entry_and_inward_rearming() {
+        let screen = Screen::test(100, 101);
+        for (edge, x, dx) in [(Edge::Left, 0.0, -1), (Edge::Right, 99.0, 1)] {
+            let boundary = Point {
+                horizontal: x,
+                vertical: 0.0,
+            };
+            let outward = Input {
+                kind: MOVE,
+                first: dx,
+                second: -200,
+                flags: 0,
+            };
+            let inward = Input {
+                first: -dx,
+                ..outward
+            };
+            assert_eq!(screen.entry(boundary, inward, edge), None);
+            assert_eq!(screen.entry(boundary, outward, edge), Some(0));
+            let mut point = screen.arrival(u16::MAX, edge);
+            assert_eq!(point.vertical, 100.0);
+            assert_eq!(screen.entry(point, outward, edge), None);
+            assert!(!screen.motion(&mut point, inward, edge));
+            assert_eq!(point.vertical, 0.0);
+            assert!(screen.motion(
+                &mut point,
+                Input {
+                    first: dx * 100,
+                    ..outward
+                },
+                edge
+            ));
+            assert_eq!(point, boundary);
+            point.horizontal = x - f64::from(dx) * 7.0;
+            assert!(!screen.rearmed(point, inward, edge));
+            point.horizontal = x - f64::from(dx) * 8.0;
+            assert_eq!(point.horizontal, screen.inset(edge));
+            assert!(!screen.rearmed(point, outward, edge));
+            assert!(screen.rearmed(point, inward, edge));
+        }
     }
 }

@@ -89,6 +89,22 @@ impl Input {
     }
 }
 
+/// The local screen boundary shared with the peer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Edge {
+    Left,
+    Right,
+}
+
+impl Edge {
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
 // Coordinates relative to the client's display origin. Losing a move cannot
 // cause drift, even if the missing move reached a display boundary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,17 +116,25 @@ pub struct Motion {
 }
 
 impl Motion {
-    pub fn arrival((width, height): (u16, u16), row: u16) -> Self {
+    pub fn arrival((width, height): (u16, u16), row: u16, edge: Edge) -> Self {
         Self {
-            x: width - 8,
+            x: match edge {
+                Edge::Right => width - 8,
+                Edge::Left => 7,
+            },
             y: ((u32::from(height - 1) * u32::from(row) + 32767) / 65535) as u16,
             critical: 0,
         }
     }
 
-    pub fn advance(&mut self, (width, height): (u16, u16), input: Input) {
+    pub fn advance(&mut self, (width, height): (u16, u16), input: Input, edge: Edge) {
         // Keep a pending edge return latched until the peer receives it.
-        if self.x < width - 1 {
+        if self.x
+            != match edge {
+                Edge::Left => 0,
+                Edge::Right => width - 1,
+            }
+        {
             self.x = i32::from(self.x)
                 .saturating_add(input.first)
                 .clamp(0, i32::from(width - 1)) as u16;

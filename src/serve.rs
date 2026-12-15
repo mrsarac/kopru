@@ -1,6 +1,6 @@
 use crate::bench::{InputCounts, Timings};
 use crate::mac::{self, Handle, Parked, Point, Screen, SecureInput};
-use crate::proto::{Body, Input, Motion, Packet, INPUTS, KEY_DOWN, MOVE, SCROLL};
+use crate::proto::{Body, Edge, Input, Motion, Packet, INPUTS, KEY_DOWN, MOVE, SCROLL};
 use crate::transport::{nonce, now, receive, SILENCE, TICK};
 use crate::wifi::{broadcast, Options, Schedule};
 use std::io;
@@ -16,6 +16,7 @@ struct Sender {
     paths: Vec<UdpSocket>,
     schedule: Schedule,
     screen: Screen,
+    edge: Edge,
     taps: [Handle; 2],
     secure: SecureInput,
     cursor: Option<Parked>,
@@ -46,6 +47,7 @@ impl Sender {
             paths,
             schedule: Schedule::new(options),
             screen,
+            edge: Edge::Left,
             taps: [null_mut(); 2],
             secure: SecureInput::default(),
             cursor: None,
@@ -114,7 +116,8 @@ impl Sender {
                 self.release("watchdog or Secure Input");
             } else {
                 if input.is_motion() {
-                    self.motion.advance(self.remote_size, input);
+                    self.motion
+                        .advance(self.remote_size, input, self.edge.opposite());
                 }
                 let body = Body::Input(input, self.motion);
                 if !input.is_motion() {
@@ -135,7 +138,7 @@ impl Sender {
             return true;
         }
 
-        let Some(row) = self.screen.entry(point, input) else {
+        let Some(row) = self.screen.entry(point, input, self.edge) else {
             return false;
         };
         if self.token == 0
@@ -145,14 +148,14 @@ impl Sender {
         {
             return false;
         }
-        let Ok(cursor) = Parked::new(point) else {
+        let Ok(cursor) = Parked::new(point, self.edge) else {
             self.release("cannot park cursor");
             return false;
         };
         self.cursor = Some(cursor);
         self.captured = InputCounts::default();
         self.sent = InputCounts::default();
-        self.motion = Motion::arrival(self.remote_size, row);
+        self.motion = Motion::arrival(self.remote_size, row, self.edge.opposite());
         self.seq = 0;
         self.last_ack = None;
         self.hello = 0;
