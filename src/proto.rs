@@ -2,7 +2,7 @@ pub const SIZE: usize = 48;
 // Version 3 sends an absolute destination and an ordering guard on every input and beat.
 const HEADER: &[u8; 3] = b"KP\x03";
 pub const SECURITY: &str =
-    "S1: plaintext UDP, explicit peers only. Encryption and pairing arrive in S3.";
+    "Plaintext UDP, explicit peers only. Encryption and pairing arrive in S3.";
 
 pub const LEFT_DOWN: u8 = 1;
 pub const LEFT_UP: u8 = 2;
@@ -42,8 +42,19 @@ pub struct Scroll {
 }
 
 impl Input {
+    pub fn is_button(kind: u8) -> bool {
+        matches!(
+            kind,
+            LEFT_DOWN | LEFT_UP | RIGHT_DOWN | RIGHT_UP | OTHER_DOWN | OTHER_UP
+        )
+    }
+
+    pub fn is_drag(kind: u8) -> bool {
+        matches!(kind, LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG)
+    }
+
     pub fn is_motion(self) -> bool {
-        matches!(self.kind, MOVE | LEFT_DRAG | RIGHT_DRAG | OTHER_DRAG)
+        self.kind == MOVE || Self::is_drag(self.kind)
     }
 
     pub fn event_flags(self) -> u64 {
@@ -89,6 +100,31 @@ impl Input {
     }
 }
 
+/// The local screen boundary shared with the peer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Edge {
+    Left,
+    Right,
+}
+
+impl Edge {
+    // run uses a separate UDP port. The challenge sequence encodes
+    // orientation and the response echoes it. Entry still uses sequence 0.
+    pub fn hello_seq(self) -> u32 {
+        match self {
+            Self::Left => 1,
+            Self::Right => 2,
+        }
+    }
+
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
 // Coordinates relative to the client's display origin. Losing a move cannot
 // cause drift, even if the missing move reached a display boundary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,24 +136,25 @@ pub struct Motion {
 }
 
 impl Motion {
-    pub fn arrival((width, height): (u16, u16), row: u16) -> Self {
+    pub fn arrival((width, height): (u16, u16), row: u16, edge: Edge) -> Self {
         Self {
-            x: width - 8,
+            x: match edge {
+                Edge::Right => width - 8,
+                Edge::Left => 7,
+            },
             y: ((u32::from(height - 1) * u32::from(row) + 32767) / 65535) as u16,
             critical: 0,
         }
     }
 
     pub fn advance(&mut self, (width, height): (u16, u16), input: Input) {
-        // Keep a pending edge return latched until the peer receives it.
-        if self.x < width - 1 {
-            self.x = i32::from(self.x)
-                .saturating_add(input.first)
-                .clamp(0, i32::from(width - 1)) as u16;
-            self.y = i32::from(self.y)
-                .saturating_add(input.second)
-                .clamp(0, i32::from(height - 1)) as u16;
-        }
+        // A guarded edge can still be left or followed vertically.
+        self.x = i32::from(self.x)
+            .saturating_add(input.first)
+            .clamp(0, i32::from(width - 1)) as u16;
+        self.y = i32::from(self.y)
+            .saturating_add(input.second)
+            .clamp(0, i32::from(height - 1)) as u16;
     }
 }
 

@@ -1,7 +1,9 @@
 mod bench;
 mod client;
+mod edge;
 mod links;
 mod mac;
+mod paths;
 mod proto;
 mod serve;
 mod transport;
@@ -9,7 +11,7 @@ mod wifi;
 mod wireless_bench;
 
 use links::{Kind, Link};
-use proto::Body;
+use proto::{Body, Edge};
 use std::io;
 use std::net::SocketAddr;
 use transport::{nonce, open, request};
@@ -19,6 +21,8 @@ kopru bench --peer IP [--peer IP]...
 kopru bench --wifi [--listen] --peer IP --timeline NEW.csv [--samples N] [--interval-ms 4]
   [--service none|vo|rv] [--dscp 0|46|48] [--copies 1|2|3] [--spacing-ms 0|1|2]
   [--warm-hz 0|100..200] [--qos interactive|default] [--multipath --peer IP%awdl0]
+kopru run --edge left|right --peer IP [--peer IP]... [--check] [wireless options]
+  [--edge-push PX] [--edge-dwell MS]
 kopru serve --peer IP [--peer IP]... [--check] [wireless options]
 kopru client --peer IP [--peer IP]... [--bench-only | --check] [wireless options]
 Supply both Wi-Fi and AWDL addresses of one Mac for dual delivery.
@@ -83,6 +87,8 @@ fn run() -> io::Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    let mut edge = None;
+    let mut resistance = edge::Settings::default();
     let mut wireless = false;
     let mut bench_cfg = wireless_bench::Config::default();
     let mut overrides = Vec::new();
@@ -97,6 +103,27 @@ fn run() -> io::Result<()> {
                 let peer = links::parse_peer(&args.next().ok_or_else(invalid)?)?;
                 if !peers.contains(&peer) {
                     peers.push(peer);
+                }
+            }
+            "--edge" if command == "run" && edge.is_none() => {
+                edge = Some(match args.next().as_deref() {
+                    Some("left") => Edge::Left,
+                    Some("right") => Edge::Right,
+                    _ => return Err(invalid()),
+                });
+            }
+            "--edge-push" | "--edge-dwell" if command == "run" => {
+                let value = args
+                    .next()
+                    .ok_or_else(invalid)?
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(invalid)?;
+                if arg == "--edge-push" {
+                    resistance.push = value;
+                } else {
+                    resistance.dwell = std::time::Duration::from_millis(value.into());
                 }
             }
             "--wifi" if command == "bench" => wireless = true,
@@ -126,10 +153,10 @@ fn run() -> io::Result<()> {
                 }
             }
             "--bench-only" if command == "client" && !check => bench_only = true,
-            "--check" if matches!(command.as_str(), "serve" | "client") && !bench_only => {
+            "--check" if matches!(command.as_str(), "serve" | "client" | "run") && !bench_only => {
                 check = true
             }
-            _ if matches!(command.as_str(), "bench" | "serve" | "client") => {
+            _ if matches!(command.as_str(), "bench" | "serve" | "client" | "run") => {
                 needs_wifi |= command == "bench";
                 if arg == "--multipath" {
                     require_both = true;
@@ -144,10 +171,28 @@ fn run() -> io::Result<()> {
         show_links(&links::list()?, &peers);
         return Ok(());
     }
-    if peers.is_empty() || !matches!(command.as_str(), "serve" | "client" | "bench") {
+    if peers.is_empty() || !matches!(command.as_str(), "serve" | "client" | "bench" | "run") {
         return Err(invalid());
     }
     let links = links::list()?;
+    if command == "run" {
+        let edge = edge.ok_or_else(invalid)?;
+        if peers.iter().any(|peer| peer.ip().is_loopback()) {
+            return Err(io::Error::other("loopback is for benchmarks only"));
+        }
+        mac::check(true)?;
+        if check {
+            return Ok(());
+        }
+        eprintln!("{}", proto::SECURITY);
+        let (paths, options) = paths::open(&links, &peers, &overrides, require_both)?;
+        if options.interactive {
+            mac::interactive()?;
+        } else {
+            mac::signals()?;
+        }
+        return serve::symmetric(paths, edge, resistance, options);
+    }
     let paths = peers
         .iter()
         .filter_map(|&peer| links.iter().find(|link| link.matches(peer)).map(|l| l.kind))
