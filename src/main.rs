@@ -1,6 +1,10 @@
 mod bench;
 mod client;
+mod displays;
 mod edge;
+mod layout;
+mod layout_file;
+mod layout_wire;
 mod links;
 mod mac;
 mod paths;
@@ -21,7 +25,7 @@ kopru bench --peer IP [--peer IP]...
 kopru bench --wifi [--listen] --peer IP --timeline NEW.csv [--samples N] [--interval-ms 4]
   [--service none|vo|rv] [--dscp 0|46|48] [--copies 1|2|3] [--spacing-ms 0|1|2]
   [--warm-hz 0|100..200] [--qos interactive|default] [--multipath --peer IP%awdl0]
-kopru run --edge left|right --peer IP [--peer IP]... [--check] [wireless options]
+kopru run [--edge left|right] [--layout-file PATH] --peer IP [--peer IP]... [--check] [wireless options]
   [--edge-push PX] [--edge-dwell MS]
 kopru serve --peer IP [--peer IP]... [--check] [wireless options]
 kopru client --peer IP [--peer IP]... [--bench-only | --check] [wireless options]
@@ -88,6 +92,7 @@ fn run() -> io::Result<()> {
         return Ok(());
     }
     let mut edge = None;
+    let mut layout_file = None;
     let mut resistance = edge::Settings::default();
     let mut wireless = false;
     let mut bench_cfg = wireless_bench::Config::default();
@@ -104,6 +109,9 @@ fn run() -> io::Result<()> {
                 if !peers.contains(&peer) {
                     peers.push(peer);
                 }
+            }
+            "--layout-file" if command == "run" && layout_file.is_none() => {
+                layout_file = Some(args.next().ok_or_else(invalid)?.into());
             }
             "--edge" if command == "run" && edge.is_none() => {
                 edge = Some(match args.next().as_deref() {
@@ -176,11 +184,15 @@ fn run() -> io::Result<()> {
     }
     let links = links::list()?;
     if command == "run" {
-        let edge = edge.ok_or_else(invalid)?;
         if peers.iter().any(|peer| peer.ip().is_loopback()) {
             return Err(io::Error::other("loopback is for benchmarks only"));
         }
+        if check {
+            let _watch = displays::Watch::register()?;
+            layout_wire::report("local", &displays::active()?);
+        }
         mac::check(true)?;
+        let config = layout_file::load(edge, layout_file)?;
         if check {
             return Ok(());
         }
@@ -191,7 +203,7 @@ fn run() -> io::Result<()> {
         } else {
             mac::signals()?;
         }
-        return serve::symmetric(paths, edge, resistance, options);
+        return serve::symmetric(paths, config, resistance, options);
     }
     let paths = peers
         .iter()

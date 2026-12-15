@@ -29,6 +29,7 @@ pub struct Resistance {
     pub settings: Settings,
     pub buttons: u32,
     contact: Option<Contact>,
+    segment: Option<usize>,
     // At most one bucket per millisecond in the inclusive sliding window.
     samples: VecDeque<(u64, u32)>,
     distance: u64,
@@ -40,6 +41,7 @@ impl Default for Resistance {
             settings: Settings::default(),
             buttons: 0,
             contact: None,
+            segment: None,
             samples: VecDeque::with_capacity(WINDOW.as_millis() as usize + 1),
             distance: 0,
         }
@@ -51,6 +53,20 @@ impl Resistance {
         self.contact = None;
         self.samples.clear();
         self.distance = 0;
+    }
+
+    pub fn crossing(
+        &mut self,
+        hit: Option<crate::layout::Crossing>,
+        dx: i32,
+        time: Duration,
+    ) -> Option<crate::layout::Crossing> {
+        let segment = hit.map(|c| c.segment);
+        if self.segment != segment {
+            self.reset();
+            self.segment = segment;
+        }
+        hit.filter(|c| self.allows(Some(c.row), dx, time))
     }
 
     // Only physical outward MOVE events at the boundary have a row.
