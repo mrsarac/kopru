@@ -1,6 +1,10 @@
 use crate::bench::{InputCounts, Timings};
 use crate::client::{self, Receiver};
+use crate::displays;
 use crate::edge::{Resistance, Settings, COOLDOWN};
+use crate::layout::Desktop;
+use crate::layout_file::Config;
+use crate::layout_wire::{self, Frame, Map, Snapshot};
 use crate::mac::{self, Handle, Parked, Point, Screen, SecureInput};
 use crate::proto::{Body, Edge, Input, Motion, Packet, INPUTS, KEY_DOWN, MOVE, SCROLL};
 use crate::transport::{nonce, now, receive, SILENCE, TICK};
@@ -21,10 +25,14 @@ const MAX_PENDING: usize = 256;
 
 struct Endpoint {
     symmetric: bool,
+    map: Option<Map>,
+    watch: Option<displays::Watch>,
+    retry_displays: bool,
+    awaiting_display_ack: bool,
     receiver: Receiver,
     armed: bool,
     gate: Resistance,
-    ready_path: Option<(usize, Body)>,
+    ready_path: Option<(usize, Body, Snapshot)>,
     pending: VecDeque<(Input, u64, u64)>,
     paths: Vec<UdpSocket>,
     schedule: Schedule,
@@ -65,13 +73,17 @@ impl Endpoint {
     fn idle(
         paths: Vec<UdpSocket>,
         screen: Screen,
-        edge: Option<Edge>,
+        map: Option<Map>,
         options: Options,
     ) -> io::Result<Self> {
-        let symmetric = edge.is_some();
-        let edge = edge.unwrap_or(Edge::Left);
+        let symmetric = map.is_some();
+        let edge = map.as_ref().map_or(Edge::Left, |m| m.edge);
         Ok(Self {
             symmetric,
+            map,
+            watch: None,
+            retry_displays: false,
+            awaiting_display_ack: false,
             receiver: Receiver::new(edge),
             armed: true,
             gate: Resistance::default(),
@@ -104,6 +116,75 @@ impl Endpoint {
         })
     }
 
+    fn active_token(&self) -> Option<u64> {
+        self.receiver
+            .token()
+            .or_else(|| self.cursor.as_ref().map(|_| self.token))
+    }
+
+    fn announce(&mut self) {
+        if let (Some(map), Some(token)) = (&self.map, self.active_token()) {
+            self.awaiting_display_ack = true;
+            let _ = map.local.send(
+                &self.paths,
+                Packet {
+                    token,
+                    seq: 0,
+                    stamp: map.local.epoch,
+                    body: Body::Displays,
+                },
+            );
+        }
+    }
+
+    fn reconfigure(&mut self, desktop: Desktop) {
+        let Some(map) = self.map.as_mut() else { return };
+        if desktop == map.local.desktop {
+            return;
+        }
+        layout_wire::report("local", &desktop);
+        let old = std::mem::replace(&mut map.local.desktop, desktop);
+        map.local.epoch = now().max(map.local.epoch + 1);
+        map.rebuild();
+        self.screen = map.local.screen();
+        self.gate.reset();
+        self.receiver.reconfigure(&old, &map.local);
+        if let Some(cursor) = &mut self.cursor {
+            cursor.restore(map.local.relocate(&old, cursor.position()));
+            if !cursor.pin() {
+                self.cancel("cannot park after display change");
+                return;
+            }
+        }
+        if self.active_token().is_some() {
+            self.announce();
+        } else {
+            // Invalidate offers sent for obsolete coordinates.
+            self.hello = 0;
+            self.token = 0;
+            self.ready_path = None;
+            self.next_tick = Instant::now();
+        }
+    }
+
+    fn refresh_displays(&mut self, tick: bool) {
+        if self.watch.as_ref().is_some_and(|watch| watch.changed()) || (tick && self.retry_displays)
+        {
+            match displays::active() {
+                Ok(desktop) => {
+                    self.retry_displays = false;
+                    self.reconfigure(desktop);
+                }
+                Err(error) => {
+                    if !self.retry_displays {
+                        eprintln!("display update deferred, keeping last valid layout: {error}");
+                    }
+                    self.retry_displays = true;
+                }
+            }
+        }
+    }
+
     fn transmit(&mut self, body: Body, stamp: u64) -> io::Result<()> {
         let packet = Packet {
             token: self.token,
@@ -123,6 +204,7 @@ impl Endpoint {
     }
 
     fn returned(&mut self) {
+        self.awaiting_display_ack = false;
         self.armed = false;
         self.next_tick = Instant::now();
         self.arm_at = self.next_tick + COOLDOWN;
@@ -146,6 +228,7 @@ impl Endpoint {
             self.sent.report("sent");
             self.timings.finish();
         }
+        self.awaiting_display_ack = false;
         self.pending.clear();
         self.ready_path = None;
         self.schedule.stop();
@@ -165,7 +248,9 @@ impl Endpoint {
     fn forward(&mut self, input: Input, stamp: u64, tap: u64) -> io::Result<()> {
         if input.is_motion() {
             // Only legacy serve latches its immediate right-edge return.
-            if self.symmetric || self.motion.x != self.remote_size.0 - 1 {
+            if let Some(peer) = self.map.as_ref().and_then(|map| map.peer.as_ref()) {
+                peer.desktop.advance(&mut self.motion, input);
+            } else if self.motion.x != self.remote_size.0 - 1 {
                 self.motion.advance(self.remote_size, input);
             }
         }
@@ -234,28 +319,63 @@ impl Endpoint {
         }
 
         if !self.armed {
-            self.armed = self.screen.rearmed(point, input, self.edge);
+            self.armed = self
+                .map
+                .as_ref()
+                .is_some_and(|map| map.local.desktop.rearmed(point, input, self.edge));
             return false;
         }
         if self.token == 0 || Instant::now() < self.arm_at || self.last.elapsed() >= SILENCE {
             self.gate.reset();
             return false;
         }
-        let row = self.screen.entry(point, input, self.edge);
-        if self.symmetric
-            && !self
+        let (row, motion, parked) = if let Some(map) = &self.map {
+            let hit = map
+                .link
+                .as_ref()
+                .and_then(|link| link.crossing(point, input));
+            let Some(hit) = self
                 .gate
-                .allows(row, input.first, Duration::from_nanos(stamp))
-        {
-            return false;
-        }
-        let Some(row) = row else {
-            return false;
+                .crossing(hit, input.first, Duration::from_nanos(stamp))
+            else {
+                return false;
+            };
+            let Some(peer) = &map.peer else {
+                return false;
+            };
+            if self.secure.enabled() {
+                return false;
+            }
+            let desk = &map.local.desktop;
+            let park = desk.park(point, self.edge);
+            let Some(display) = desk.display_id(park) else {
+                return false;
+            };
+            let motion = Motion {
+                epoch: peer.epoch,
+                ..hit.arrival
+            };
+            eprintln!(
+                "crossing: segment={} from_display={} to_display={:?}",
+                hit.segment,
+                display,
+                peer.desktop.display_id(peer.desktop.point(motion))
+            );
+            (motion.y, motion, Parked::at(park, display))
+        } else {
+            let Some(row) = self.screen.entry(point, input, self.edge) else {
+                return false;
+            };
+            if self.secure.enabled() {
+                return false;
+            }
+            (
+                row,
+                Motion::arrival(self.remote_size, row, self.edge.opposite()),
+                Parked::new(point, self.edge),
+            )
         };
-        if self.secure.enabled() {
-            return false;
-        }
-        let Ok(cursor) = Parked::new(point, self.edge) else {
+        let Ok(cursor) = parked else {
             self.release("cannot park cursor");
             return false;
         };
@@ -265,11 +385,11 @@ impl Endpoint {
         }
         self.captured = InputCounts::default();
         self.sent = InputCounts::default();
-        self.motion = Motion::arrival(self.remote_size, row, self.edge.opposite());
+        self.motion = motion;
         self.seq = 0;
         self.last_ack = None;
         self.hello = 0;
-        if self.transmit(Body::Enter(row), 0).is_err() {
+        if self.transmit(Body::Enter(row), motion.epoch).is_err() {
             self.release("entry failed");
             return false;
         }
@@ -297,6 +417,14 @@ impl Endpoint {
                 self.token = cookie;
                 self.remote_size = (width, height);
                 self.last = Instant::now();
+            }
+            Body::BackAt { row, epoch } if packet.token == self.token => {
+                if let (Some(map), Some(cursor)) = (&self.map, &mut self.cursor) {
+                    if let Some(motion) = map.arrival(row, epoch) {
+                        cursor.return_to(map.local.desktop.point(motion));
+                    }
+                }
+                self.release("peer returned control");
             }
             Body::Back if packet.token == self.token => self.release("peer returned control"),
             Body::Ack { posted, received }
@@ -326,7 +454,38 @@ impl Endpoint {
         }
     }
 
-    fn dispatch(&mut self, index: usize, packet: Packet, end: u64) -> io::Result<()> {
+    fn read(&mut self, index: usize) -> io::Result<Option<Body>> {
+        let frame = if self.symmetric {
+            match layout_wire::receive(&self.paths[index]) {
+                // In dual delivery a healthy path can still ACK. The
+                // watchdog bounds silence if both paths go away.
+                Err(_) if self.paths.len() == 2 => return Ok(None),
+                result => result?,
+            }
+        } else {
+            match receive(&self.paths[index]) {
+                Err(_) if self.paths.len() == 2 => return Ok(None),
+                result => result?.map(|(packet, time)| Frame {
+                    packet,
+                    time,
+                    snapshot: None,
+                }),
+            }
+        };
+        let Some(frame) = frame else {
+            return Ok(None);
+        };
+        self.dispatch(index, frame.packet, frame.time, frame.snapshot)?;
+        Ok(Some(frame.packet.body))
+    }
+
+    fn dispatch(
+        &mut self,
+        index: usize,
+        packet: Packet,
+        end: u64,
+        snapshot: Option<Snapshot>,
+    ) -> io::Result<()> {
         if !self.symmetric {
             self.reply(packet, end);
             return Ok(());
@@ -337,7 +496,49 @@ impl Endpoint {
             self.cancel("Secure Input");
             return Ok(());
         }
+        if let (Some(map), Some(peer)) = (&self.map, &snapshot) {
+            if peer.offset != -map.local.offset {
+                eprintln!("layout: peer_top_mm must have opposite signs and equal magnitudes");
+                return Ok(());
+            }
+        }
         match packet.body {
+            Body::Displays => {
+                if self.active_token() != Some(packet.token) {
+                    return Ok(());
+                }
+                let (Some(peer), Some(map)) = (snapshot, &mut self.map) else {
+                    return Ok(());
+                };
+                if peer.epoch != packet.stamp {
+                    return Ok(());
+                }
+                if map.peer.as_ref().is_none_or(|p| p.epoch < peer.epoch) {
+                    self.remote_size = peer.desktop.dimensions();
+                    map.install(peer, &mut self.motion);
+                    self.gate.reset();
+                }
+                return client::reply(
+                    &self.paths,
+                    index,
+                    dual,
+                    Packet {
+                        body: Body::DisplayAck,
+                        ..packet
+                    },
+                );
+            }
+            Body::DisplayAck => {
+                if self.active_token() == Some(packet.token)
+                    && self
+                        .map
+                        .as_ref()
+                        .is_some_and(|map| map.local.epoch == packet.stamp)
+                {
+                    self.awaiting_display_ack = false;
+                }
+                return Ok(());
+            }
             Body::Pong { .. } => return Ok(()),
             Body::Ping => {
                 return client::reply(
@@ -353,8 +554,14 @@ impl Endpoint {
                     },
                 );
             }
-            Body::Ready { .. } => {
-                if self.receiver.active()
+            Body::Ready { width, height, .. } => {
+                let Some(peer) = snapshot else {
+                    return Ok(());
+                };
+                if peer.desktop.dimensions() != (width, height)
+                    || packet.stamp > end
+                    || end - packet.stamp >= SILENCE.as_nanos() as u64
+                    || self.receiver.active()
                     || self.cursor.is_some()
                     || packet.token != self.hello
                     || packet.seq != self.edge.hello_seq()
@@ -364,17 +571,22 @@ impl Endpoint {
                 // A pair must answer this challenge with one session cookie
                 // and display size on two distinct explicit sockets.
                 if dual {
-                    match self.ready_path {
+                    match &self.ready_path {
                         None => {
-                            self.ready_path = Some((index, packet.body));
+                            self.ready_path = Some((index, packet.body, peer));
                             return Ok(());
                         }
-                        Some((first, _)) if first == index => return Ok(()),
-                        Some((_, body)) if body != packet.body => {
+                        Some((first, _, _)) if *first == index => return Ok(()),
+                        Some((_, body, old)) if *body != packet.body || *old != peer => {
                             self.release("different offers on the two paths");
                             return Err(io::Error::other("wireless peers disagree on session"));
                         }
                         _ => {}
+                    }
+                }
+                if let Some(map) = &mut self.map {
+                    if map.install(peer, &mut self.motion) {
+                        self.gate.reset();
                     }
                 }
                 let starting = self.token == 0;
@@ -384,7 +596,7 @@ impl Endpoint {
                 }
                 return Ok(());
             }
-            Body::Ack { .. } | Body::Back => {
+            Body::Ack { .. } | Body::Back | Body::BackAt { .. } => {
                 self.reply(packet, end);
                 return Ok(());
             }
@@ -395,13 +607,25 @@ impl Endpoint {
             {
                 return Ok(())
             }
+            Body::Hello => {
+                let (Some(peer), Some(map)) = (snapshot, &mut self.map) else {
+                    return Ok(());
+                };
+                if map.peer.as_ref().is_none_or(|old| old.epoch < peer.epoch) {
+                    self.token = 0;
+                    map.install(peer, &mut self.motion);
+                    self.gate.reset();
+                }
+            }
             _ => {}
         }
         // Both Macs can ask at once. The Mac with a right edge (the mini)
         // wins a tie between pending requests. A granted crossing always wins.
         // Never yield to an unrecognized cookie, even during arbitration.
         let entering = self.receiver.can_enter(0, packet);
-        if entering && (self.gate.buttons != 0 || Instant::now() < self.arm_at) {
+        let invalid_entry = matches!(packet.body, Body::Enter(row)
+            if self.map.as_ref().and_then(|map|map.arrival(row,packet.stamp)).is_none());
+        if entering && (invalid_entry || self.gate.buttons != 0 || Instant::now() < self.arm_at) {
             self.receiver.cancel(&self.paths, dual);
             return client::reply(
                 &self.paths,
@@ -435,16 +659,25 @@ impl Endpoint {
         // In run mode only one logical peer can own the session. Both
         // connected paths use the same receiver and deduplication state.
         let receiving = self.receiver.active();
-        if let Some(body) =
-            self.receiver
-                .handle(0, packet, self.screen, end, Some(&mut self.gate))?
-        {
+        if let Some(body) = self.receiver.handle(
+            0,
+            packet,
+            self.screen,
+            end,
+            Some(&mut self.gate),
+            self.map.as_ref(),
+        )? {
             if receiving && !self.receiver.active() {
                 // Refresh the offer immediately for a change of direction.
                 // Re-entry still requires genuine inward pointer movement.
                 self.returned();
             }
-            client::reply(&self.paths, index, dual, Packet { body, ..packet })?;
+            if let (Body::Ready { .. }, Some(map)) = (body, &self.map) {
+                map.local
+                    .send(&self.paths[index..=index], Packet { body, ..packet })?;
+            } else {
+                client::reply(&self.paths, index, dual, Packet { body, ..packet })?;
+            }
         }
         Ok(())
     }
@@ -457,12 +690,16 @@ impl Endpoint {
 
     fn deadline(&mut self) -> Duration {
         let time = Instant::now();
+        self.refresh_displays(time >= self.next_tick);
         self.expire_receiver(time);
         if self.token != 0 && time.duration_since(self.last) >= SILENCE {
             self.release("two seconds without a reply");
         }
         if time >= self.next_tick {
             self.next_tick = time + TICK;
+            if self.awaiting_display_ack {
+                self.announce();
+            }
             if self.secure.enabled() {
                 self.cancel("Secure Input");
             } else if self.receiver.active() {
@@ -479,19 +716,21 @@ impl Endpoint {
             } else {
                 self.hello = nonce();
                 self.ready_path = None;
-                let _ = broadcast(
-                    &self.paths,
-                    Packet {
-                        token: self.hello,
-                        seq: if self.symmetric {
-                            self.edge.hello_seq()
-                        } else {
-                            0
-                        },
-                        stamp: now(),
-                        body: Body::Hello,
+                let hello = Packet {
+                    token: self.hello,
+                    seq: if self.symmetric {
+                        self.edge.hello_seq()
+                    } else {
+                        0
                     },
-                );
+                    stamp: now(),
+                    body: Body::Hello,
+                };
+                if let Some(map) = &self.map {
+                    let _ = map.local.send(&self.paths, hello);
+                } else {
+                    let _ = broadcast(&self.paths, hello);
+                }
             }
         }
         let deadline = if self.token == 0 {
@@ -586,16 +825,9 @@ unsafe extern "C" fn on_reply(fd: Handle, _: usize, data: Handle) {
         .iter()
         .position(|socket| socket.as_raw_fd() == native)
     {
-        match receive(&sender.paths[index]) {
-            Ok(Some((packet, end))) => {
-                if let Err(error) = sender.dispatch(index, packet, end) {
-                    eprintln!("peer: {error}");
-                    sender.cancel("peer I/O failed");
-                }
-            }
-            Ok(None) => {}
-            Err(_) if sender.paths.len() == 1 => sender.cancel("socket error"),
-            Err(_) => {} // The other path can still ACK. The watchdog bounds silence.
+        if let Err(error) = sender.read(index) {
+            eprintln!("peer: {error}");
+            sender.cancel("peer I/O failed");
         }
     }
     CFFileDescriptorEnableCallBacks(fd, 1);
@@ -645,16 +877,20 @@ pub fn run(paths: Vec<UdpSocket>, ready: Packet, end: u64, options: Options) -> 
 
 pub fn symmetric(
     paths: Vec<UdpSocket>,
-    edge: Edge,
+    config: Config,
     settings: Settings,
     options: Options,
 ) -> io::Result<()> {
+    let edge = config.edge;
     eprintln!(
         "run: local edge {edge:?}, push={} px dwell={} ms, waiting for opposite peer",
         settings.push,
         settings.dwell.as_millis()
     );
-    let mut endpoint = Endpoint::idle(paths, Screen::main()?, Some(edge), options)?;
+    let watch = displays::Watch::register()?;
+    let map = Map::new(displays::active()?, config);
+    let mut endpoint = Endpoint::idle(paths, map.local.screen(), Some(map), options)?;
+    endpoint.watch = Some(watch);
     endpoint.gate.settings = settings;
     run_loop(endpoint)
 }

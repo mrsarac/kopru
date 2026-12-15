@@ -1,5 +1,7 @@
 use crate::bench::InputCounts;
 use crate::edge::Resistance;
+use crate::layout::Desktop;
+use crate::layout_wire::{Map, Snapshot};
 use crate::mac::{self, Point, Screen, SecureInput};
 use crate::proto::*;
 use crate::transport::{descriptor, nonce, now, receive, send, wait, SILENCE, TICK};
@@ -199,6 +201,7 @@ impl Returns {
 
 pub(crate) struct Receiver {
     returns: Returns,
+    returned: Option<(usize, u64, Body)>,
     edge: Edge,
     active: Option<Control>,
     offer: Option<(usize, u64, Instant)>,
@@ -216,6 +219,7 @@ impl Receiver {
         Self {
             edge,
             returns: Returns::default(),
+            returned: None,
             active: None,
             offer: None,
             secure: SecureInput::default(),
@@ -233,6 +237,35 @@ impl Receiver {
             && self.offer.is_some_and(|(path, cookie, offered)| {
                 index == path && packet.token == cookie && offered.elapsed() < SILENCE
             })
+    }
+
+    pub fn token(&self) -> Option<u64> {
+        self.active.as_ref().map(|control| control.token)
+    }
+
+    pub fn reconfigure(&mut self, old: &Desktop, new: &Snapshot) {
+        self.offer = None;
+        if let Some(control) = &mut self.active {
+            new.rebase(old, &mut control.motion);
+            control.point = new.desktop.point(control.motion);
+            // Rebase the visible cursor even when the next packet is a
+            // zero-delta heartbeat or a click. A warp emits no input event.
+            #[cfg(not(test))]
+            if unsafe { mac::CGWarpMouseCursorPosition(control.point) } != 0 {
+                eprintln!(
+                    "pointer: reconfiguration warp failed, next input will use the new position"
+                );
+            }
+            eprintln!(
+                "pointer: reconfigured display={:?}",
+                new.desktop.display_id(control.point)
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub fn position(&self) -> Point {
+        self.active.as_ref().unwrap().point
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -265,10 +298,11 @@ impl Receiver {
     pub fn handle(
         &mut self,
         index: usize,
-        packet: Packet,
+        mut packet: Packet,
         screen: Screen,
         received: u64,
         mut resistance: Option<&mut Resistance>,
+        map: Option<&Map>,
     ) -> io::Result<Option<Body>> {
         // First arrival wins. Late copies, including Enter, must not post,
         // disarm the crossing or refresh its watchdog.
@@ -294,10 +328,32 @@ impl Receiver {
                 height,
             }));
         }
+        // The second path can deliver a duplicate or a later input before
+        // the first BackAt reaches its destination. Both need the same row.
+        if let Some((path, token, body)) = self.returned {
+            if path == index && token == packet.token {
+                return Ok(Some(body));
+            }
+        }
         if let Body::Enter(row) = packet.body {
             if self.can_enter(index, packet) {
                 self.offer = None;
-                let point = screen.arrival(row, self.edge);
+                let (point, motion) = if let Some(map) = map {
+                    let Some(arrival) = map.arrival(row, packet.stamp) else {
+                        return Ok(Some(Body::Back));
+                    };
+                    let p = map.local.desktop.point(arrival);
+                    eprintln!(
+                        "pointer: entered display={:?}",
+                        map.local.desktop.display_id(p)
+                    );
+                    (p, arrival)
+                } else {
+                    (
+                        screen.arrival(row, self.edge),
+                        Motion::arrival((width, height), row, self.edge),
+                    )
+                };
                 mac::post(
                     Input {
                         kind: MOVE,
@@ -311,12 +367,7 @@ impl Receiver {
                 if let Some(gate) = &mut resistance {
                     gate.reset();
                 }
-                self.active = Some(Control::new(
-                    index,
-                    packet.token,
-                    point,
-                    Motion::arrival((width, height), row, self.edge),
-                ));
+                self.active = Some(Control::new(index, packet.token, point, motion));
                 eprintln!("entry: posted");
                 return Ok(Some(Body::Ack {
                     posted: 0,
@@ -339,6 +390,30 @@ impl Receiver {
         if !control.matches(index, packet) {
             return Ok(Some(Body::Back));
         }
+        // The remote Mac may still be sending against the previous snapshot.
+        // Preserve critical ordering, including button releases, during the
+        // change. Old absolute targets cannot be used with the new origin.
+        let mut stale = false;
+        if let Some(map) = map {
+            let input = match packet.body {
+                Body::Input(input, _) if input.is_motion() => Some(input),
+                _ => None,
+            };
+            if let Body::Input(_, target) | Body::Beat(target) = &mut packet.body {
+                if target.epoch != map.local.epoch {
+                    stale = true;
+                    let critical = target.critical;
+                    *target = control.motion;
+                    target.critical = critical;
+                    if let Some(input) = input {
+                        map.local.desktop.advance(target, input);
+                    }
+                } else if !map.local.desktop.contains(*target) {
+                    self.active = None;
+                    return Ok(Some(Body::Back));
+                }
+            }
+        }
         let gap = packet.seq != control.seq.wrapping_add(1);
         let Ok(actions) = control.apply(packet, (width, height)) else {
             // A matching Leave or critical sequence gap ends the session.
@@ -348,29 +423,52 @@ impl Receiver {
         };
         if let Some(gate) = &mut resistance {
             // A missing move could have left the edge between samples.
-            if gap {
+            if gap || stale {
                 gate.reset();
             }
-            // apply() recovers dropped movement from absolute coordinates.
-            // At the boundary the recovered delta is zero. Only the original
-            // accepted MOVE carries pressure, never a recovered drag or beat.
+            // Only raw motion can build pressure. A recovered move, beat or
+            // stale target after a reconfiguration cannot initiate a return.
             if let Body::Input(input, target) = packet.body {
-                let row = screen.entry(screen.location(target), input, self.edge);
                 if control.held_buttons.contains(&true) || Input::is_button(input.kind) {
                     gate.reset();
-                } else if input.is_motion()
-                    && gate.allows(row, input.first, Duration::from_nanos(packet.stamp))
-                {
-                    self.returns
-                        .record(&control.posted, control.entered.elapsed());
-                    let side = match self.edge {
-                        Edge::Left => "left",
-                        Edge::Right => "right",
+                } else if !stale && input.is_motion() {
+                    let point = screen.location(target);
+                    let time = Duration::from_nanos(packet.stamp);
+                    let back = if let Some(map) = map {
+                        let hit = map
+                            .link
+                            .as_ref()
+                            .and_then(|link| link.crossing(point, input));
+                        gate.crossing(hit, input.first, time)
+                            .zip(map.peer.as_ref())
+                            .map(|(hit, peer)| Body::BackAt {
+                                row: hit.arrival.y,
+                                epoch: peer.epoch,
+                            })
+                    } else {
+                        gate.allows(screen.entry(point, input, self.edge), input.first, time)
+                            .then_some(Body::Back)
                     };
-                    eprintln!("return: {side} edge");
-                    self.active = None;
-                    return Ok(Some(Body::Back));
+                    if let Some(back) = back {
+                        self.returns
+                            .record(&control.posted, control.entered.elapsed());
+                        let side = match self.edge {
+                            Edge::Left => "left",
+                            Edge::Right => "right",
+                        };
+                        eprintln!("return: {side} edge");
+                        self.returned = Some((index, packet.token, back));
+                        self.active = None;
+                        return Ok(Some(back));
+                    }
                 }
+            }
+        }
+        if let Some(map) = map {
+            let desk = &map.local.desktop;
+            let next = desk.display_id(desk.point(control.motion));
+            if next != desk.display_id(control.point) {
+                eprintln!("pointer: moved display={next:?}");
             }
         }
         let mut reply = Body::Ack {
@@ -393,7 +491,7 @@ pub fn reply(paths: &[UdpSocket], index: usize, multipath: bool, packet: Packet)
         return send(&paths[index], packet);
     }
     debug_assert_eq!(paths.len(), 2);
-    if packet.body == Body::Back {
+    if matches!(packet.body, Body::Back | Body::BackAt { .. }) {
         crate::wifi::broadcast(paths, packet)
     } else {
         send(&paths[index], packet).or_else(|_| send(&paths[1 - index], packet))
@@ -453,7 +551,9 @@ pub fn run(sockets: Vec<UdpSocket>, bench_only: bool, multipath: bool) -> io::Re
                 // Only an explicitly configured infra + AWDL pair shares a
                 // cookie and sequence. Other configured peers stay isolated.
                 let path = if multipath { 0 } else { index };
-                let Some(response) = receiver.handle(path, packet, display, received, None)? else {
+                let Some(response) =
+                    receiver.handle(path, packet, display, received, None, None)?
+                else {
                     continue;
                 };
                 response
@@ -522,6 +622,7 @@ mod tests {
             x: 0,
             y: 50,
             critical: 0,
+            epoch: 0,
         };
         // The entire burst is delivered at once. Packet 3 is missing.
         for (seq, ms, dx) in [
@@ -546,13 +647,13 @@ mod tests {
                 ),
             };
             let response = receiver
-                .handle(0, packet, screen, 1, Some(&mut gate))
+                .handle(0, packet, screen, 1, Some(&mut gate), None)
                 .unwrap();
             if seq < 6 {
                 assert!(matches!(response, Some(Body::Ack { .. })));
                 assert_eq!(
                     receiver
-                        .handle(0, packet, screen, 1, Some(&mut gate))
+                        .handle(0, packet, screen, 1, Some(&mut gate), None)
                         .unwrap(),
                     None
                 );
@@ -584,7 +685,9 @@ mod tests {
             ..packet
         };
         assert_eq!(
-            receiver.handle(0, unsolicited, display, 0, None).unwrap(),
+            receiver
+                .handle(0, unsolicited, display, 0, None, None)
+                .unwrap(),
             Some(Body::Back)
         );
         receiver.offer = Some((0, 77, Instant::now()));
@@ -594,7 +697,7 @@ mod tests {
             ..packet
         };
         assert_eq!(
-            receiver.handle(0, leave, display, 0, None).unwrap(),
+            receiver.handle(0, leave, display, 0, None, None).unwrap(),
             Some(Body::Back)
         );
         assert!(receiver.offer.is_none());
@@ -606,7 +709,7 @@ mod tests {
         ] {
             receiver.offer = offer;
             assert_eq!(
-                receiver.handle(0, packet, display, 0, None).unwrap(),
+                receiver.handle(0, packet, display, 0, None, None).unwrap(),
                 Some(Body::Back)
             );
             assert!(receiver.active.is_none());
@@ -652,7 +755,7 @@ mod tests {
         ] {
             assert_eq!(
                 receiver
-                    .handle(0, packet, Screen::default(), 0, None)
+                    .handle(0, packet, Screen::default(), 0, None, None)
                     .unwrap(),
                 None
             );
@@ -696,7 +799,9 @@ mod tests {
                 ),
             ] {
                 assert_eq!(
-                    receiver.handle(path, packet, screen, 0, None).unwrap(),
+                    receiver
+                        .handle(path, packet, screen, 0, None, None)
+                        .unwrap(),
                     Some(Body::Back)
                 );
                 assert_eq!(receiver.deadline(), deadline);
@@ -704,7 +809,7 @@ mod tests {
             }
             assert_eq!(
                 receiver
-                    .handle(0, Packet { body, ..leave }, screen, 0, None)
+                    .handle(0, Packet { body, ..leave }, screen, 0, None, None)
                     .unwrap(),
                 Some(Body::Back)
             );

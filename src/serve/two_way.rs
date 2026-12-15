@@ -1,6 +1,23 @@
 // Exercise two real connected UDP endpoints. Only desktop parking and
 // CGEventPost are replaced in these tests. No app receives test input.
 use super::*;
+use crate::layout::Display;
+
+fn test_map(edge: Edge) -> Map {
+    Map::new(
+        Desktop::new(vec![Display {
+            id: 1,
+            width: 200,
+            height: 100,
+            ..Display::default()
+        }])
+        .unwrap(),
+        Config {
+            edge,
+            peer_top_mm: 0,
+        },
+    )
+}
 use crate::proto::{
     Scroll, FLAGS, KEY_UP, LEFT_DOWN, LEFT_DRAG, LEFT_UP, OTHER_DOWN, OTHER_UP, RIGHT_DOWN,
     RIGHT_UP,
@@ -13,7 +30,7 @@ fn endpoint(paths: Vec<UdpSocket>, edge: Edge) -> Endpoint {
         multipath: paths.len() == 2,
         ..Options::default()
     };
-    Endpoint::idle(paths, Screen::test(200, 100), Some(edge), options).unwrap()
+    Endpoint::idle(paths, Screen::test(200, 100), Some(test_map(edge)), options).unwrap()
 }
 
 fn pair(edge: Edge, n: usize) -> (Endpoint, Endpoint) {
@@ -33,10 +50,9 @@ fn pair(edge: Edge, n: usize) -> (Endpoint, Endpoint) {
 
 fn read_one(ep: &mut Endpoint, index: usize) -> Body {
     wait(&mut [descriptor(&ep.paths[index])], TICK).unwrap();
-    let (packet, at) = receive(&ep.paths[index]).unwrap().expect("expected packet");
-    ep.dispatch(index, packet, at).unwrap();
+    let body = ep.read(index).unwrap().expect("expected packet");
     assert!(!(ep.receiver.active() && ep.cursor.is_some()));
-    packet.body
+    body
 }
 
 fn offers(a: &mut Endpoint, b: &mut Endpoint) {
@@ -79,16 +95,16 @@ fn direction(edge: Edge) -> i32 {
 fn tap(ep: &mut Endpoint, input: Input, synthetic: bool) -> bool {
     let x = if input.first.signum() == direction(ep.edge) {
         if ep.edge == Edge::Right {
-            199.0
+            ep.screen.width - 1.0
         } else {
             0.0
         }
     } else {
-        100.0
+        ep.screen.width / 2.0
     };
     let point = Point {
-        horizontal: x,
-        vertical: 50.0,
+        horizontal: x + ep.screen.origin.horizontal,
+        vertical: ep.screen.origin.vertical + ep.screen.height.min(1080.0) / 2.0,
     };
     let event = if synthetic {
         mac::create_post_event(input, point, 2)
@@ -187,7 +203,13 @@ fn both_directions_preserve_wheel_drag_keys_and_hysteresis() {
         assert!(matches!(read_one(&mut a, 0), Body::Ack { .. }));
         assert!(tap(&mut a, movement(-direction(edge) * 60), false));
         read_one(&mut b, 0);
-        assert_eq!(read_one(&mut a, 0), Body::Back);
+        let back = read_one(&mut a, 0);
+        assert!(matches!(back, Body::BackAt { .. }));
+        // The delayed copies of contact and push must repeat the mapped row.
+        for _ in 0..2 {
+            read_one(&mut b, 1);
+            assert_eq!(read_one(&mut a, 0), back);
+        }
         assert!(a.cursor.is_none() && !b.receiver.active());
         assert!(a.next_tick <= Instant::now() && b.next_tick <= Instant::now());
         // Emulate refreshed offers. Outward movement and synthetic warps
@@ -270,7 +292,7 @@ fn remote_drag_can_leave_the_edge_and_return_needs_a_fresh_push() {
         }
         assert!(tap(&mut a, movement(dx.signum()), false));
         read_one(&mut b, 0);
-        assert_eq!(read_one(&mut a, 0), Body::Back);
+        assert!(matches!(read_one(&mut a, 0), Body::BackAt { .. }));
         assert!(a.cursor.is_none() && !b.receiver.active());
     }
 }
@@ -281,9 +303,10 @@ fn same_edge_and_conflicting_wireless_offers_cannot_arm_a_crossing() {
     b.edge = Edge::Left;
     b.deadline();
     assert_eq!(read_one(&mut a, 0), Body::Hello);
-    assert!(receive(&b.paths[0]).unwrap().is_none());
+    assert!(layout_wire::receive(&b.paths[0]).unwrap().is_none());
 
-    let (mut a, _b) = pair(Edge::Left, 2);
+    let (mut a, b) = pair(Edge::Left, 2);
+    let snapshot = b.map.unwrap().local;
     a.deadline();
     let mut reply = Packet {
         token: a.hello,
@@ -295,15 +318,15 @@ fn same_edge_and_conflicting_wireless_offers_cannot_arm_a_crossing() {
             height: 100,
         },
     };
-    a.dispatch(0, reply, now()).unwrap();
-    a.dispatch(0, reply, now()).unwrap();
+    a.dispatch(0, reply, now(), Some(snapshot.clone())).unwrap();
+    a.dispatch(0, reply, now(), Some(snapshot.clone())).unwrap();
     assert_eq!(a.token, 0);
     reply.body = Body::Ready {
         cookie: 2,
         width: 200,
         height: 100,
     };
-    assert!(a.dispatch(1, reply, now()).is_err());
+    assert!(a.dispatch(1, reply, now(), Some(snapshot.clone())).is_err());
     assert_eq!(a.token, 0);
 }
 
@@ -370,9 +393,8 @@ fn until(ep: &mut Endpoint, ready: impl Fn(&Endpoint) -> bool) -> io::Result<()>
         wait(&mut fds, ep.deadline().min(remaining))?;
         for (index, fd) in fds.iter().enumerate() {
             if fd.revents != 0 {
-                match receive(&ep.paths[index]) {
-                    Ok(Some((packet, time))) => ep.dispatch(index, packet, time)?,
-                    Ok(None) => {}
+                match ep.read(index) {
+                    Ok(_) => {}
                     Err(e) if e.kind() == io::ErrorKind::ConnectionRefused && ep.token == 0 => {}
                     Err(e) => return Err(e),
                 }
@@ -399,7 +421,14 @@ fn two_macs() -> io::Result<()> {
     let (paths, options) = paths::open(&links::list()?, &peers, &[], peers.len() == 2)?;
     mac::SIMULATED.set(true);
     mac::interactive()?;
-    let mut ep = Endpoint::idle(paths, Screen::test(200, 100), Some(edge), options)?;
+    let map = Map::new(
+        office(edge == Edge::Left),
+        Config {
+            edge,
+            peer_top_mm: 0,
+        },
+    );
+    let mut ep = Endpoint::idle(paths, map.local.screen(), Some(map), options)?;
     for source in [Edge::Right, Edge::Left] {
         let mut expected = InputCounts::default();
         for event in sequence(source) {
@@ -436,4 +465,116 @@ fn two_macs() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn office(lid_open: bool) -> Desktop {
+    let mut list = vec![Display {
+        id: 11,
+        width: 1920,
+        height: 1080,
+        y: if lid_open { -1080 } else { 0 },
+        mm_width: 598,
+        mm_height: 336,
+        ..Display::default()
+    }];
+    if lid_open {
+        list.push(Display {
+            id: 12,
+            width: 1800,
+            height: 1169,
+            mm_width: 302,
+            mm_height: 196,
+            ..Display::default()
+        });
+    }
+    Desktop::new(list).unwrap()
+}
+
+fn send_input(from: &mut Endpoint, to: &mut Endpoint, event: Input) {
+    assert!(tap(from, event, false));
+    assert!(matches!(read_one(to, 0), Body::Input(..)));
+    assert!(matches!(read_one(from, 0), Body::Ack { .. }));
+}
+
+#[test]
+fn live_session_tracks_lid_and_removed_display_even_with_stale_input() {
+    let (mut mini, mut laptop) = pair(Edge::Right, 1);
+    mini.reconfigure(office(false));
+    laptop.reconfigure(office(false));
+    enter(&mut mini, &mut laptop);
+    let token = mini.token;
+    assert_eq!(
+        laptop.receiver.position(),
+        Point {
+            horizontal: 7.0,
+            vertical: 540.0
+        }
+    );
+    laptop.reconfigure(office(true));
+    assert_eq!(read_one(&mut mini, 0), Body::Displays);
+    assert_eq!(read_one(&mut laptop, 0), Body::DisplayAck);
+    assert!(!laptop.awaiting_display_ack);
+    assert_eq!(
+        laptop.receiver.position(),
+        Point {
+            horizontal: 7.0,
+            vertical: -540.0
+        }
+    );
+    send_input(&mut mini, &mut laptop, input(MOVE, 300, 800, 0));
+    assert_eq!(
+        laptop.receiver.position(),
+        Point {
+            horizontal: 307.0,
+            vertical: 260.0
+        }
+    );
+    // The lower display has no shared edge. Repeated pushes stay remote.
+    for _ in 0..3 {
+        send_input(&mut mini, &mut laptop, movement(-500));
+    }
+    send_input(&mut mini, &mut laptop, input(LEFT_DOWN, 0, 1, 0));
+    laptop.reconfigure(office(false));
+    // Deliver an old-geometry release before the source receives the new snapshot.
+    assert!(tap(&mut mini, input(LEFT_UP, 0, 1, 0), false));
+    read_one(&mut laptop, 0);
+    assert_eq!(read_one(&mut mini, 0), Body::Displays);
+    assert_eq!(read_one(&mut laptop, 0), Body::DisplayAck);
+    assert!(matches!(read_one(&mut mini, 0), Body::Ack { .. }));
+    send_input(&mut mini, &mut laptop, input(MOVE, 100, 20, 0));
+    assert_eq!(
+        laptop.receiver.position(),
+        Point {
+            horizontal: 100.0,
+            vertical: 280.0
+        }
+    );
+    assert_eq!(laptop.receiver.token(), Some(token));
+    assert_eq!(mini.token, token);
+    assert!(mini.cursor.is_some());
+    send_input(&mut mini, &mut laptop, movement(-200));
+    assert!(tap(&mut mini, movement(-60), false));
+    read_one(&mut laptop, 0);
+    assert!(matches!(
+        read_one(&mut mini, 0),
+        Body::BackAt { row: 280, .. }
+    ));
+    assert!(mini.cursor.is_none() && !laptop.receiver.active());
+}
+
+#[test]
+fn matching_offer_cannot_enter_a_wall_or_an_obsolete_desktop() {
+    for stale in [false, true] {
+        let (mut mini, mut laptop) = pair(Edge::Right, 1);
+        mini.reconfigure(office(false));
+        laptop.reconfigure(office(true));
+        offers(&mut mini, &mut laptop);
+        let epoch = laptop.map.as_ref().unwrap().local.epoch;
+        let row = if stale { 540 } else { 1500 };
+        mini.transmit(Body::Enter(row), epoch - u64::from(stale))
+            .unwrap();
+        read_one(&mut laptop, 0);
+        assert_eq!(read_one(&mut mini, 0), Body::Back);
+        assert!(!laptop.receiver.active() && laptop.armed);
+    }
 }

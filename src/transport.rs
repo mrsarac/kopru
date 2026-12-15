@@ -69,6 +69,14 @@ pub fn bind(
 }
 
 pub fn send(socket: &UdpSocket, packet: Packet) -> io::Result<()> {
+    if let Body::Input(_, motion) | Body::Beat(motion) = packet.body {
+        if motion.epoch != 0 {
+            let mut data = [0; SIZE + 8];
+            data[..SIZE].copy_from_slice(&packet.encode());
+            data[SIZE..].copy_from_slice(&motion.epoch.to_be_bytes());
+            return socket.send(&data).map(|_| ());
+        }
+    }
     socket.send(&packet.encode()).map(|_| ())
 }
 
