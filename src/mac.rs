@@ -17,9 +17,9 @@ pub struct Point {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Screen {
-    origin: Point,
-    width: f64,
-    height: f64,
+    pub(crate) origin: Point,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
 }
 
 pub const SESSION: u32 = 1;
@@ -76,7 +76,7 @@ extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
     fn CGSessionCopyCurrentDictionary() -> Handle;
     fn CGMainDisplayID() -> u32;
-    fn CGDisplayBounds(display: u32) -> Screen;
+    pub(crate) fn CGDisplayBounds(display: u32) -> Screen;
     fn CGDisplayHideCursor(display: u32) -> i32;
     fn CGDisplayShowCursor(display: u32) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
@@ -236,16 +236,6 @@ impl Screen {
         }
     }
 
-    // The tap excludes our posts before this check. A warp or continued
-    // outward movement immediately after returning cannot arm another entry.
-    pub fn rearmed(&self, point: Point, input: Input, edge: Edge) -> bool {
-        input.is_motion()
-            && match edge {
-                Edge::Left => input.first > 0 && point.horizontal >= self.inset(edge),
-                Edge::Right => input.first < 0 && point.horizontal <= self.inset(edge),
-            }
-    }
-
     pub fn entry(&self, point: Point, input: Input, edge: Edge) -> Option<u16> {
         let outward = match edge {
             Edge::Left => input.first < 0 && point.horizontal <= self.origin.horizontal + 0.5,
@@ -318,31 +308,50 @@ thread_local! {
 pub struct Parked {
     display: u32,
     restore: Point,
+    destination: Option<Point>,
     samples: u64,
     max_drift: f64,
 }
 
 impl Parked {
     pub fn new(mut point: Point, edge: Edge) -> io::Result<Self> {
+        let display = unsafe { CGMainDisplayID() };
+        point.horizontal = unsafe { CGDisplayBounds(display) }.inset(edge);
+        point.vertical = point.vertical.round();
+        Self::at(point, display)
+    }
+
+    pub fn restore(&mut self, point: Point) {
+        self.restore = point;
+    }
+
+    pub fn return_to(&mut self, point: Point) {
+        self.destination = Some(point);
+    }
+
+    pub fn position(&self) -> Point {
+        self.restore
+    }
+
+    pub fn at(point: Point, display: u32) -> io::Result<Self> {
         #[cfg(test)]
         if SIMULATED.get() {
             return Ok(Self {
                 display: 0,
                 restore: point,
+                destination: None,
                 samples: 0,
                 max_drift: 0.0,
             });
         }
         unsafe {
-            let display = CGMainDisplayID();
-            point.horizontal = CGDisplayBounds(display).inset(edge);
-            point.vertical = point.vertical.round();
             if CGDisplayHideCursor(display) != 0 {
                 return Err(io::Error::other("cannot hide cursor"));
             }
             let mut guard = Self {
                 display,
                 restore: point,
+                destination: None,
                 samples: 0,
                 max_drift: 0.0,
             };
@@ -396,7 +405,7 @@ impl Drop for Parked {
         }
         self.sample("after");
         unsafe {
-            CGWarpMouseCursorPosition(self.restore);
+            CGWarpMouseCursorPosition(self.destination.unwrap_or(self.restore));
             CGAssociateMouseAndMouseCursorPosition(1);
             CGDisplayShowCursor(self.display);
         }
@@ -634,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn both_edges_require_outward_entry_and_inward_rearming() {
+    fn legacy_edges_require_outward_entry() {
         let screen = Screen::test(100, 101);
         for (edge, x, dx) in [(Edge::Left, 0.0, -1), (Edge::Right, 99.0, 1)] {
             let boundary = Point {
@@ -667,12 +676,9 @@ mod tests {
                 edge
             ));
             assert_eq!(point, boundary);
-            point.horizontal = x - f64::from(dx) * 7.0;
-            assert!(!screen.rearmed(point, inward, edge));
+
             point.horizontal = x - f64::from(dx) * 8.0;
             assert_eq!(point.horizontal, screen.inset(edge));
-            assert!(!screen.rearmed(point, outward, edge));
-            assert!(screen.rearmed(point, inward, edge));
         }
     }
 }
